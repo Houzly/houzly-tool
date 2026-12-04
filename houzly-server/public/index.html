@@ -894,7 +894,7 @@ input.row-cb{width:16px;height:16px;cursor:pointer;accent-color:var(--blue)}
   <div class="nav-group"><div class="nav-group-label">Sistema</div>
     <div class="nav-item" onclick="showPage('impostazioni')"><span class="nav-icon">&#9881;</span> Impostazioni</div>
   </div>
-  <div class="sidebar-footer">Houzly Snc di Carella Daniele e Ruberti Romeo<br>P.IVA 02499920516<br>Via A. de Gasperi 90, Terranuova Bracciolini<br><span style="opacity:0.5;font-size:9px">build v131 · 26/11 · Contratti con firma digitale</span></div>
+  <div class="sidebar-footer">Houzly Snc di Carella Daniele e Ruberti Romeo<br>P.IVA 02499920516<br>Via A. de Gasperi 90, Terranuova Bracciolini<br><span style="opacity:0.5;font-size:9px">build v132 · 04/12 · Costi extra (gas) al proprietario</span></div>
 </nav>
 <!-- MAIN -->
 <div id="main">
@@ -2094,6 +2094,7 @@ input.row-cb{width:16px;height:16px;cursor:pointer;accent-color:var(--blue)}
         <div class="field"><label>Commissione OTA (&euro;)</label><input type="number" id="p-comm-abs" step="0.01" value="0" oninput="calcScorporo()"><div class="field-hint" style="font-size:10.5px;color:var(--text-light);margin-top:4px">Smoobu compila automaticamente. Modificabile a mano.</div></div>
         <div class="field"><label>Tassa di Soggiorno (&euro;/persona/notte)</label><input type="number" id="p-tassa-pn" step="0.01" value="0" oninput="calcScorporo()"><div class="field-hint">Tot = &euro;/pax &times; ospiti &times; notti</div></div><div class="field"><label>Override Tassa Totale (&euro;) <span style="font-weight:400;color:var(--text-light);font-size:11px">— opzionale, sovrascrive il calcolo</span></label><input type="number" id="p-tassa-tot" step="0.01" value="" placeholder="lascia vuoto per calcolo auto" oninput="calcScorporo()"><div id="p-tassa-auto-hint"></div></div>
         <div class="field"><label>Spese Pulizia (&euro;)</label><input type="number" id="p-pulizia" step="0.01" value="0" oninput="calcScorporo()"></div>
+        <div class="field"><label>Costi extra al proprietario (&euro;)</label><div style="display:flex;gap:6px"><input type="number" id="p-extra" step="0.01" value="0" oninput="calcScorporo()" style="flex:1"><input type="text" id="p-extra-nome" placeholder="Gas" style="width:110px"></div><div class="field-hint">Es. gas o riscaldamento pagati dall'ospite: fuori dal compenso Houzly, vanno al proprietario come le pulizie</div></div>
         <div class="field"><label>% Compenso Houzly</label><input type="number" id="p-houzly-perc" step="0.1" value="20" oninput="calcScorporo()"></div>
         <div class="field"><label>IVA 22% su Houzly</label><select id="p-iva22" onchange="calcScorporo()"><option value="0">No (esente)</option><option value="1">S&igrave; (+ 22%)</option></select></div>
       </div>
@@ -3265,7 +3266,11 @@ function doCalc(b){
   // Le locazioni transitorie hanno un calcolo a payout dedicato: lì non si applica.
   var rimb=(!b.transitorio&&+b.rimborso>0)?r2(+b.rimborso):0;
   var rimbCar=rimb?((b.rimborso_carico==='proprietario'||b.rimborso_carico==='houzly')?b.rimborso_carico:'condiviso'):'';
-  var netto=r2(tot-comm_ota-tassa-pulizia-(rimbCar==='condiviso'?rimb:0));
+  // v132: costi extra pagati dall'ospite da girare al proprietario (es. gas, riscaldamento).
+  // Come le pulizie: fuori dalla base del compenso Houzly; vanno interi al proprietario
+  // dentro il canone. La commissione OTA su questi importi resta nel netto condiviso.
+  var extra=(!b.transitorio&&+b.extra_owner>0)?r2(+b.extra_owner):0;
+  var netto=r2(tot-comm_ota-tassa-pulizia-extra-(rimbCar==='condiviso'?rimb:0));
   var houzly=r2(netto*(b.houzly_perc/100));
   // IVA su Houzly: NON applicata se la prenotazione è Aggiuntiva (b.black),
   // perché Houzly non emette fattura su quelle.
@@ -3275,7 +3280,7 @@ function doCalc(b){
   // la versa la piattaforma a lei, non Houzly. Il denaro è già suo.
   // Houzly deve RICEVERE da lei: compenso + IVA + rimborso pulizie anticipate.
   var incassoDiretto=!!b.incasso_diretto;
-  var canone=r2(netto-houzly-iva22-(rimbCar==='proprietario'?rimb:0));
+  var canone=r2(netto-houzly-iva22-(rimbCar==='proprietario'?rimb:0)+extra);
   // v107: rimborso a carico Houzly → cala compenso+IVA della stessa cifra (dopo aver fissato il canone)
   if(rimbCar==='houzly'){ var _hz=r2(houzly+iva22-rimb); if(iva22>0){ houzly=r2(_hz/1.22); iva22=r2(_hz-houzly); } else houzly=_hz; }
   // Se pulizie_owner: le pulizie vengono restituite al proprietario sopra il canone
@@ -3284,8 +3289,9 @@ function doCalc(b){
   // v52: saldo a favore Houzly quando incasso diretto
   // = compenso + IVA + pulizie anticipate da Houzly (pulizie OFF = trattenute da Houzly)
   var saldo_houzly=incassoDiretto?r2(houzly+iva22+(pulizieOwner?0:pulizia)):0;
-  return{tot:tot,comm_ota:comm_ota,tassa:tassa,pulizia:pulizia,netto:netto,houzly:houzly,iva22:iva22,canone:canone,rimborso_pulizie:rimborso_pulizie,canone_totale:canone_totale,pulizie_owner:pulizieOwner,incasso_diretto:incassoDiretto,saldo_houzly:saldo_houzly,comm_pag:comm_pag,metodo_pag:b.metodo_pag||'',rimborso:rimb,rimborso_carico:rimbCar,rimb_lordo:(rimbCar&&rimbCar!=='houzly')?rimb:0};
+  return{tot:tot,comm_ota:comm_ota,tassa:tassa,pulizia:pulizia,netto:netto,houzly:houzly,iva22:iva22,canone:canone,rimborso_pulizie:rimborso_pulizie,canone_totale:canone_totale,pulizie_owner:pulizieOwner,incasso_diretto:incassoDiretto,saldo_houzly:saldo_houzly,comm_pag:comm_pag,metodo_pag:b.metodo_pag||'',rimborso:rimb,rimborso_carico:rimbCar,rimb_lordo:(rimbCar&&rimbCar!=='houzly')?rimb:0,extra_owner:extra,extra_owner_nome:extra?(b.extra_owner_nome||'Gas'):''};
 }
+function extraLbl(c){ return (c&&c.extra_owner_nome)?String(c.extra_owner_nome).toLowerCase():'costi extra'; } // v132
 function r2(n){return Math.round((+(n||0))*100)/100;}
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -5418,6 +5424,7 @@ function editPren(id){
   }
   document.getElementById('p-tassa-pn').value=b.tassa_pn||0;document.getElementById('p-tassa-tot').value=b.tassa_tot||'';
   document.getElementById('p-pulizia').value=b.pulizia||0;
+  if(document.getElementById('p-extra')){ document.getElementById('p-extra').value=b.extra_owner||0; document.getElementById('p-extra-nome').value=b.extra_owner_nome||''; } // v132
   document.getElementById('p-houzly-perc').value=b.houzly_perc||20;
   document.getElementById('p-iva22').value=b.iva22?'1':'0';
   var elInc=document.getElementById('p-incasso-diretto');
@@ -5730,6 +5737,7 @@ function viewPren(id){
       +'</div>';
   }
   if(c.tassa>0)html+=row('Tassa di soggiorno','-'+eur(c.tassa),false,'var(--red)');
+  if(c.extra_owner>0)html+=row('Costi extra ('+extraLbl(c)+') → al proprietario','-'+eur(c.extra_owner),false,'var(--red)'); // v132
   html+=row('Netto Host',eur(c.netto),true,'var(--blue)');
   html+=row('Compenso Houzly ('+r2(b.houzly_perc)+'%)','-'+eur(c.houzly),false,'var(--orange)');
   if(c.iva22>0)html+=row('IVA 22% su Houzly','-'+eur(c.iva22),false,'var(--orange)');
@@ -5739,6 +5747,7 @@ function viewPren(id){
     +'<div>'
     +'<div style="color:rgba(255,255,255,0.7);font-size:13px;font-weight:600">Canone Proprietario</div>'
     +(c.pulizie_owner&&c.rimborso_pulizie>0?'<div style="color:#4ade80;font-size:11px;margin-top:2px">incl. rimborso pulizie '+eur(c.rimborso_pulizie)+'</div>':'')
+    +(c.extra_owner>0?'<div style="color:#4ade80;font-size:11px;margin-top:2px">incl. '+extraLbl(c)+' '+eur(c.extra_owner)+'</div>':'')
     +'</div>'
     +'<span style="color:var(--cyan);font-size:22px;font-weight:800;font-variant-numeric:tabular-nums">'+eur(c.pulizie_owner?c.canone_totale:c.canone)+'</span>'
     +'</div>';
@@ -5800,6 +5809,7 @@ function openNewModal(){
   document.getElementById('p-tot').value='';
   document.getElementById('p-tassa-pn').value=0;document.getElementById('p-tassa-tot').value='';
   document.getElementById('p-pulizia').value=0;
+  if(document.getElementById('p-extra')){ document.getElementById('p-extra').value=0; document.getElementById('p-extra-nome').value=''; } // v132
   document.getElementById('p-comm-abs').value=0;
   document.getElementById('p-houzly-perc').value=20;
   document.getElementById('p-iva22').value='0';
@@ -6487,7 +6497,7 @@ function calcScorporo(){
   var _trEl=document.getElementById('p-transitorio');
   if(_trEl&&_trEl.checked&&typeof renderTRPreview==='function') renderTRPreview();
   var canale=document.getElementById('p-canale').value;
-  var b={tot:+document.getElementById('p-tot').value||0,canale:canale,comm_ota_abs:+document.getElementById('p-comm-abs').value||0,tassa_pn:+document.getElementById('p-tassa-pn').value||0,tassa_tot:(document.getElementById('p-tassa-tot').value!==''?+document.getElementById('p-tassa-tot').value:null),notti:+document.getElementById('p-notti').value||0,n_ospiti:+document.getElementById('p-n-ospiti').value||1,pulizia:+document.getElementById('p-pulizia').value||0,houzly_perc:+document.getElementById('p-houzly-perc').value||0,iva22:document.getElementById('p-iva22').value==='1',incasso_diretto:!!(document.getElementById('p-incasso-diretto')&&document.getElementById('p-incasso-diretto').checked),proprieta_id:document.getElementById('p-prop-sel').value};
+  var b={tot:+document.getElementById('p-tot').value||0,canale:canale,comm_ota_abs:+document.getElementById('p-comm-abs').value||0,tassa_pn:+document.getElementById('p-tassa-pn').value||0,tassa_tot:(document.getElementById('p-tassa-tot').value!==''?+document.getElementById('p-tassa-tot').value:null),notti:+document.getElementById('p-notti').value||0,n_ospiti:+document.getElementById('p-n-ospiti').value||1,pulizia:+document.getElementById('p-pulizia').value||0,extra_owner:+((document.getElementById('p-extra')||{}).value)||0,houzly_perc:+document.getElementById('p-houzly-perc').value||0,iva22:document.getElementById('p-iva22').value==='1',incasso_diretto:!!(document.getElementById('p-incasso-diretto')&&document.getElementById('p-incasso-diretto').checked),proprieta_id:document.getElementById('p-prop-sel').value};
   if(!b.tot){document.getElementById('sc-rows').innerHTML='<div style="color:rgba(255,255,255,0.3);font-size:12px">Inserisci importo OTA</div>';return;}
   Object.assign(b,rimbReadForm()); b.transitorio=!!(_trEl&&_trEl.checked); // v107
   var c=doCalc(b);
@@ -6537,7 +6547,7 @@ function goStep(n){
 function buildConfirm(){
   var propId=document.getElementById('p-prop-sel').value;
   var own=ownerOfProp(propId);
-  var b={tot:+document.getElementById('p-tot').value||0,canale:document.getElementById('p-canale').value,comm_ota_abs:+document.getElementById('p-comm-abs').value||0,tassa_pn:+document.getElementById('p-tassa-pn').value||0,tassa_tot:(document.getElementById('p-tassa-tot').value!==''?+document.getElementById('p-tassa-tot').value:null),notti:+document.getElementById('p-notti').value||0,n_ospiti:+document.getElementById('p-n-ospiti').value||1,pulizia:+document.getElementById('p-pulizia').value||0,houzly_perc:+document.getElementById('p-houzly-perc').value||0,iva22:document.getElementById('p-iva22').value==='1',proprieta_id:document.getElementById('p-prop-sel').value};
+  var b={tot:+document.getElementById('p-tot').value||0,canale:document.getElementById('p-canale').value,comm_ota_abs:+document.getElementById('p-comm-abs').value||0,tassa_pn:+document.getElementById('p-tassa-pn').value||0,tassa_tot:(document.getElementById('p-tassa-tot').value!==''?+document.getElementById('p-tassa-tot').value:null),notti:+document.getElementById('p-notti').value||0,n_ospiti:+document.getElementById('p-n-ospiti').value||1,pulizia:+document.getElementById('p-pulizia').value||0,extra_owner:+((document.getElementById('p-extra')||{}).value)||0,houzly_perc:+document.getElementById('p-houzly-perc').value||0,iva22:document.getElementById('p-iva22').value==='1',proprieta_id:document.getElementById('p-prop-sel').value};
   Object.assign(b,rimbReadForm()); var _trC=document.getElementById('p-transitorio'); b.transitorio=!!(_trC&&_trC.checked); // v107
   var c=doCalc(b);
   document.getElementById('confirm-summary').innerHTML=
@@ -6564,10 +6574,11 @@ function savePren(){
   var newCommAbs=(canale==='Diretta')?0:(+document.getElementById('p-comm-abs').value||0);
   // comm_ota_perc tenuto per retrocompatibilità (visualizzazioni che usano %)
   var newCommPerc=newTot>0?r2(newCommAbs/newTot*100):0;
-  var b={id:uid(),proprieta_id:propId,canale:canale,ota_num:document.getElementById('p-ota-num').value,ospite_nome:document.getElementById('p-ospite-nome').value.trim(),n_ospiti:+document.getElementById('p-n-ospiti').value||1,ospite_cf:document.getElementById('p-ospite-cf').value,ospite_email:document.getElementById('p-ospite-email').value,ospite_ind:document.getElementById('p-ospite-ind').value,checkin:document.getElementById('p-checkin').value,checkout:document.getElementById('p-checkout').value,notti:+document.getElementById('p-notti').value||0,tot:newTot,comm_ota_perc:newCommPerc,comm_ota_abs:newCommAbs,tassa_pn:+document.getElementById('p-tassa-pn').value||0,tassa_tot:(document.getElementById('p-tassa-tot').value!==''?+document.getElementById('p-tassa-tot').value:null),pulizia:+document.getElementById('p-pulizia').value||0,houzly_perc:+document.getElementById('p-houzly-perc').value||0,iva22:document.getElementById('p-iva22').value==='1',incasso_diretto:!!(document.getElementById('p-incasso-diretto')&&document.getElementById('p-incasso-diretto').checked),note:document.getElementById('p-note').value,meseReportOverride:(document.getElementById('p-mese-override')?document.getElementById('p-mese-override').value:''),meseReportConfermato:!!(document.getElementById('p-mese-confermato')&&document.getElementById('p-mese-confermato').checked),soggiorno_lungo:!!(document.getElementById('p-soggiorno-lungo')&&document.getElementById('p-soggiorno-lungo').checked),sl_base:(document.getElementById('p-sl-base')&&document.getElementById('p-sl-base').value!==''?+document.getElementById('p-sl-base').value:null),sl_pulizia_mese:(document.getElementById('p-sl-pulizia-mese')?document.getElementById('p-sl-pulizia-mese').value:''),sl_chiuso_al:(document.getElementById('p-sl-chiuso-al')?document.getElementById('p-sl-chiuso-al').value:''),sl_ultimo_mese:(document.getElementById('p-sl-ultimo-mese')?document.getElementById('p-sl-ultimo-mese').value:''),calc:{}};
+  var b={id:uid(),proprieta_id:propId,canale:canale,ota_num:document.getElementById('p-ota-num').value,ospite_nome:document.getElementById('p-ospite-nome').value.trim(),n_ospiti:+document.getElementById('p-n-ospiti').value||1,ospite_cf:document.getElementById('p-ospite-cf').value,ospite_email:document.getElementById('p-ospite-email').value,ospite_ind:document.getElementById('p-ospite-ind').value,checkin:document.getElementById('p-checkin').value,checkout:document.getElementById('p-checkout').value,notti:+document.getElementById('p-notti').value||0,tot:newTot,comm_ota_perc:newCommPerc,comm_ota_abs:newCommAbs,tassa_pn:+document.getElementById('p-tassa-pn').value||0,tassa_tot:(document.getElementById('p-tassa-tot').value!==''?+document.getElementById('p-tassa-tot').value:null),pulizia:+document.getElementById('p-pulizia').value||0,extra_owner:+((document.getElementById('p-extra')||{}).value)||0,houzly_perc:+document.getElementById('p-houzly-perc').value||0,iva22:document.getElementById('p-iva22').value==='1',incasso_diretto:!!(document.getElementById('p-incasso-diretto')&&document.getElementById('p-incasso-diretto').checked),note:document.getElementById('p-note').value,meseReportOverride:(document.getElementById('p-mese-override')?document.getElementById('p-mese-override').value:''),meseReportConfermato:!!(document.getElementById('p-mese-confermato')&&document.getElementById('p-mese-confermato').checked),soggiorno_lungo:!!(document.getElementById('p-soggiorno-lungo')&&document.getElementById('p-soggiorno-lungo').checked),sl_base:(document.getElementById('p-sl-base')&&document.getElementById('p-sl-base').value!==''?+document.getElementById('p-sl-base').value:null),sl_pulizia_mese:(document.getElementById('p-sl-pulizia-mese')?document.getElementById('p-sl-pulizia-mese').value:''),sl_chiuso_al:(document.getElementById('p-sl-chiuso-al')?document.getElementById('p-sl-chiuso-al').value:''),sl_ultimo_mese:(document.getElementById('p-sl-ultimo-mese')?document.getElementById('p-sl-ultimo-mese').value:''),calc:{}};
   // v101: locazione transitoria
   Object.assign(b, trReadForm());
   Object.assign(b, rimbReadForm()); // v107
+  if(document.getElementById('p-extra')){ b.extra_owner=r2(+document.getElementById('p-extra').value||0); b.extra_owner_nome=b.extra_owner>0?(document.getElementById('p-extra-nome').value.trim()||'Gas'):''; } // v132
   if(b.transitorio) b.soggiorno_lungo=false;
   b.calc=doCalc(b);
   var eBtnS=document.getElementById('btn-save-pren');
@@ -7169,6 +7180,7 @@ function applySoggiornoLungoCalc(bks, meseNum, annoVal){
     vb.notti=q.notti;
     vb.pulizia=q.pulizia;
     vb.rimborso=q.rimborso||0; // v107
+    vb.extra_owner=(+b.extra_owner>0&&q.nottiTot>0)?r2(+b.extra_owner*(q.notti/q.nottiTot)):0; // v132
     // La commissione OTA va ricalcolata in proporzione: uso la % effettiva sul totale reale.
     // Se comm_ota_abs era assoluta sul totale pieno, la riduco in proporzione alle notti del mese.
     if(b.comm_ota_abs!=null && +b.comm_ota_abs>0 && q.nottiTot>0){
@@ -7703,11 +7715,11 @@ function previewReportProp(){
         +'<td>'+eur(b.calc.tot)+'</td>'
         +'<td>'+eur(b.calc.comm_ota)+rptRimbNote(b.calc)+'</td>'
         +'<td>'+eur(b.calc.tassa)+'</td>'
-        +'<td>'+eur(b.calc.pulizia)+'</td>'
+        +'<td>'+eur(b.calc.pulizia)+(b.calc.extra_owner>0?'<br><span style="font-size:10px;color:var(--text-light)">+ '+extraLbl(b.calc)+' '+eur(b.calc.extra_owner)+'</span>':'')+'</td>'
         +'<td>'+eur(b.calc.netto)+'</td>'
         +'<td>'+eur(b.calc.houzly)+'</td>'
         +(isBlack?'':'<td>'+(b.iva22?eur(b.calc.iva22):'&mdash;')+'</td>')
-        +(b.calc.pulizie_owner?'<td style="font-weight:700;color:var(--blue)">'+eur(b.calc.canone)+'<br><span style="font-size:10px;color:var(--green);font-weight:600">+'+eur(b.calc.rimborso_pulizie)+' pul.</span><br><span style="font-size:10.5px;color:var(--cyan);font-weight:800">= '+eur(b.calc.canone_totale)+'</span></td>':'<td style="font-weight:700;color:var(--blue)">'+eur(b.calc.canone)+'</td>')
+        +(b.calc.pulizie_owner?'<td style="font-weight:700;color:var(--blue)">'+eur(b.calc.canone)+(b.calc.extra_owner>0?'<br><span style="font-size:10px;color:var(--text-light)">incl. '+extraLbl(b.calc)+' '+eur(b.calc.extra_owner)+'</span>':'')+'<br><span style="font-size:10px;color:var(--green);font-weight:600">+'+eur(b.calc.rimborso_pulizie)+' pul.</span><br><span style="font-size:10.5px;color:var(--cyan);font-weight:800">= '+eur(b.calc.canone_totale)+'</span></td>':'<td style="font-weight:700;color:var(--blue)">'+eur(b.calc.canone)+'</td>')
         +'</tr>';
     }).join('');
   }
@@ -7799,11 +7811,13 @@ function previewReportProp(){
        +(bks.some(function(b){return b.calc.rimborso>0;})?'<div class="rpt-sum-row"><span>Rimborsi ospiti</span><span style="color:var(--red)">- '+eur(r2(bks.reduce(function(s,b){return s+(b.calc.rimborso||0);},0)))+'</span></div>':'')
        +'<div class="rpt-sum-row"><span>Tasse di soggiorno</span><span style="color:var(--red)">- '+eur(r2(bks.reduce(function(s,b){return s+b.calc.tassa;},0)))+'</span></div>'
        +'<div class="rpt-sum-row"><span>Spese pulizia</span><span style="color:var(--red)">- '+eur(r2(bks.reduce(function(s,b){return s+b.calc.pulizia;},0)))+'</span></div>'
+       +(bks.some(function(b){return b.calc.extra_owner>0;})?'<div class="rpt-sum-row"><span>Costi extra pagati dall\'ospite (gas e simili)</span><span style="color:var(--red)">- '+eur(r2(bks.reduce(function(s,b){return s+(b.calc.extra_owner||0);},0)))+'</span></div>':'')
        +'<div class="rpt-sum-row"><span>Compenso Houzly</span><span style="color:var(--orange)">- '+eur(r2(bks.reduce(function(s,b){return s+b.calc.houzly;},0)))+'</span></div>'
        +(bks.some(function(b){return b.iva22;})?'<div class="rpt-sum-row"><span>IVA 22% su Houzly</span><span style="color:var(--orange)">- '+eur(r2(bks.reduce(function(s,b){return s+(b.iva22?b.calc.iva22:0);},0)))+'</span></div>':'')
        +(bks.some(function(b){return b.calc.pulizie_owner&&b.calc.rimborso_pulizie>0;})
          ?'<div class="rpt-sum-row"><span>Rimborso pulizie al proprietario</span><span style="color:var(--green);font-weight:600">+ '+eur(r2(bks.reduce(function(s,b){return s+(b.calc.rimborso_pulizie||0);},0)))+'</span></div>'
          :'')
+       +(bks.some(function(b){return b.calc.extra_owner>0;})?'<div class="rpt-sum-row"><span>Costi extra girati al proprietario</span><span style="color:var(--green);font-weight:600">+ '+eur(r2(bks.reduce(function(s,b){return s+(b.calc.extra_owner||0);},0)))+'</span></div>':'')
        +'<div class="rpt-sum-row" style="border-top:1px solid rgba(255,255,255,0.15);margin-top:6px;padding-top:8px"><span style="font-weight:700">Totale guadagno proprietario</span><span style="font-weight:700">'+eur(sommaNetti)+'</span></div>'
        +((fiscRitenutaAttiva(own)||(isGroup&&(function(){var _fp=grp?(DB.proprieta.find(function(p){return grp.children&&grp.children.indexOf(p.id)>=0;})):null;var _fo=_fp?DB.proprietari.find(function(x){return x.id===_fp.proprietario_id;}):null;return fiscRitenutaAttiva(_fo);}())))
          ?'<div class="rpt-sum-row" style="margin-top:14px;border-top:1px solid rgba(255,255,255,0.1);padding-top:10px"><span>Ritenuta d\'Acconto 21%</span><span style="color:var(--red);font-weight:700">- '+eur(cedolare)+'</span></div>'
@@ -8188,7 +8202,7 @@ function printReportContinue(selectedAntIds, markRecuperati){
       +'<td class="r">'+eur(b.calc.tot)+'</td>'
       +'<td class="r">'+eur(b.calc.comm_ota)+rptRimbNotePdf(b.calc)+'</td>'
       +'<td class="r">'+eur(b.calc.tassa)+'</td>'
-      +'<td class="r">'+eur(b.calc.pulizia)+'</td>'
+      +'<td class="r">'+eur(b.calc.pulizia)+(b.calc.extra_owner>0?'<div style="font-size:8px;color:#777">+ '+extraLbl(b.calc)+' '+eur(b.calc.extra_owner)+'</div>':'')+'</td>'
       +'<td class="r">'+eur(b.calc.houzly)+'</td>'
       +(isBlack?'':'<td class="r">'+(b.iva22?eur(b.calc.iva22):'—')+'</td>')
       +(b.calc.pulizie_owner
@@ -8213,9 +8227,11 @@ function printReportContinue(selectedAntIds, markRecuperati){
      +(bksNorm.some(function(b){return b.calc.rimborso>0;})?srow('Rimborsi ospiti','- '+eur(r2(bksNorm.reduce(function(s,b){return s+(b.calc.rimborso||0);},0))),'neg'):'')
      +srow('Tasse di soggiorno','- '+eur(bksNorm.reduce(function(s,b){return s+b.calc.tassa;},0)),'neg')
      +srow('Spese pulizia','- '+eur(bksNorm.reduce(function(s,b){return s+b.calc.pulizia;},0)),'neg')
+     +(bksNorm.some(function(b){return b.calc.extra_owner>0;})?srow('Costi extra pagati dall\'ospite (gas e simili)','- '+eur(r2(bksNorm.reduce(function(s,b){return s+(b.calc.extra_owner||0);},0))),'neg'):'')
      +srow('Compenso Houzly','- '+eur(bksNorm.reduce(function(s,b){return s+b.calc.houzly;},0)),'neg')
      +(bksNorm.some(function(b){return b.iva22;})?srow('IVA 22% su Houzly','- '+eur(bksNorm.reduce(function(s,b){return s+(b.iva22?b.calc.iva22:0);},0)),'neg'):'')
      +(bksNorm.some(function(b){return b.calc.pulizie_owner&&b.calc.rimborso_pulizie>0;})?srow('Rimborso pulizie al proprietario','+ '+eur(bksNorm.reduce(function(s,b){return s+(b.calc.rimborso_pulizie||0);},0)),'pos'):'')
+     +(bksNorm.some(function(b){return b.calc.extra_owner>0;})?srow('Costi extra girati al proprietario','+ '+eur(r2(bksNorm.reduce(function(s,b){return s+(b.calc.extra_owner||0);},0))),'pos'):'')
      +srow('Totale guadagno proprietario',eur(sommaNetti2),'total')
      +((fiscRitenutaAttiva(own)||(isGroup2&&(function(){var _fp2=grp2?(DB.proprieta.find(function(p){return grp2.children&&grp2.children.indexOf(p.id)>=0;})):null;var _fo2=_fp2?DB.proprietari.find(function(x){return x.id===_fp2.proprietario_id;}):null;return fiscRitenutaAttiva(_fo2);})()))
        ?srow('Ritenuta d\'Acconto 21%','- '+eur(cedolare2),'neg')
@@ -8676,6 +8692,29 @@ function parseSmoobuDetail(detail,key){
   }
   return 0;
 }
+// v132: voci del prezzo pagate dall'ospite che spettano al proprietario (non pulizie, non tassa).
+// Booking: righe dei "Dettagli" (es. "costo gas … EUR 175"); altri canali: dettaglio prezzi Smoobu.
+var EXTRA_OWNER_RX=/(^|[^a-z])(gas|riscaldament|legna|energia|elettric|utenz|consum|heating|firewood)/i;
+function smoobuExtraOwner(detail,pe,isBooking){
+  var tot=0, nomi=[];
+  var nomeDi=function(t){ var m=String(t||'').match(EXTRA_OWNER_RX); var k=m?m[2].toLowerCase():''; return /gas/.test(k)?'Gas':(/riscald|heating/.test(k)?'Riscaldamento':(/legna|firewood/.test(k)?'Legna':(/elettric|energia/.test(k)?'Energia':'Consumi'))); };
+  if(isBooking&&detail){
+    detail.split(/\r?\n/).forEach(function(line){
+      line=line.replace(/\r/g,'').trim(); if(!line) return;
+      if(/pulizi|cleaning|tassa|city tax/i.test(line)||!EXTRA_OWNER_RX.test(line)) return;
+      var m=line.match(/EUR\s*([\d.,]+)/i); if(!m) return;
+      var v=parseFloat(m[1].replace(',','.')); if(v>0){ tot+=v; var n=nomeDi(line); if(nomi.indexOf(n)<0) nomi.push(n); }
+    });
+  }
+  if(!tot&&Array.isArray(pe)){
+    pe.forEach(function(p){
+      if(!p||p.type==='cleaningFee'||p.type==='cityTax'||p.type==='basePrice') return;
+      if(/pulizi|cleaning|tassa|city tax/i.test(p.name||'')||!EXTRA_OWNER_RX.test(p.name||'')) return;
+      var v=+p.amount||0; if(v>0){ tot+=v; var n=nomeDi(p.name); if(nomi.indexOf(n)<0) nomi.push(n); }
+    });
+  }
+  return {tot:Math.round(tot*100)/100, nome:nomi.join(' e ')||'Gas'};
+}
 function smoobuPortale(p){
   if(!p)return'Diretta';
   var l=p.toLowerCase();
@@ -8828,6 +8867,7 @@ function processSmoobu(file){
         // Airbnb→ NON presente nel CSV Smoobu (inserire manualmente)
         var pulizia=0;
         if(isBooking)pulizia=parseSmoobuDetail(detail,'costo pulizia');
+        var exCsv=smoobuExtraOwner(detail,[],isBooking); // v132: gas & co. al proprietario
 
         // Tassa di soggiorno:
         // Booking→'Tassa di soggiorno' nei Dettagli
@@ -8861,6 +8901,7 @@ function processSmoobu(file){
           checkin:checkin,checkout:checkout,notti:notti,
           tot:tot,comm_ota_perc:comm_ota_perc,comm_ota_abs:comm_ota_abs,tassa_pn:r2(tassaTot>0&&notti>0&&n_ospiti>0?tassaTot/(notti*n_ospiti):0),tassa_tot:null,
           pulizia:pulizia,houzly_perc:houzly_perc,iva22:iva22,
+          extra_owner:exCsv.tot>0?exCsv.tot:0,extra_owner_nome:exCsv.tot>0?exCsv.nome:'',
           note:otaRef,calc:{}};
         b.calc=doCalc(b);
         newBks.push(b);imported++;
@@ -16541,7 +16582,8 @@ async function ckiSyncBilling() {
 // prenotazione viene segnalata come "da verificare".
 var SYNC_FIELDS = ['proprieta_id','canale','checkin','checkout','notti','n_ospiti','ospite_nome','ospite_email',
                    'tot','comm_ota_abs','comm_ota_perc','pulizia','tassa_tot','note',
-                   'comm_pag','metodo_pag','pag_ref'] // v113: pagamento online dal sito;
+                   'comm_pag','metodo_pag','pag_ref', // v113: pagamento online dal sito
+                   'extra_owner','extra_owner_nome'] // v132: costi extra al proprietario (gas…);
 var _syncState = { running:false, lastSince:null, timer:null, lastSummary:null, syncFrom:'2026-09-01' };
 
 function syncNum(v){ var n=parseFloat(v); return isNaN(n)?0:r2(n); }
@@ -16574,6 +16616,8 @@ function syncDerive(item){
   }
   // v113: prenotazione dal sito → le pulizie incluse nel totale arrivano dal server
   if(!pulizia&&item.directPay&&+item.directPay.cleaning>0) pulizia=+item.directPay.cleaning;
+  // v132: costi extra da girare al proprietario (gas, riscaldamento, legna…)
+  var ex=smoobuExtraOwner(detail,pe,isBooking);
   // Tassa di soggiorno: come il CSV
   var tassaTot=0;
   if(isBooking) tassaTot=parseSmoobuDetail(detail,'tassa di soggiorno')||syncNum(r['city-tax']);
@@ -16599,7 +16643,9 @@ function syncDerive(item){
       // v113: prenotazione pagata online dal sito (dati da Stripe, via server)
       comm_pag: (item.directPay&&item.directPay.fee!=null)?r2(+item.directPay.fee):0,
       metodo_pag: item.directPay?(item.directPay.method||'online'):'',
-      pag_ref: item.directPay?item.directPay.ref:''
+      pag_ref: item.directPay?item.directPay.ref:'',
+      extra_owner: ex.tot>0?r2(ex.tot):0,
+      extra_owner_nome: ex.tot>0?ex.nome:''
     }
   };
 }
