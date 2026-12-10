@@ -190,6 +190,10 @@ canvas{display:block;width:100%;height:190px;touch-action:none;cursor:crosshair}
   <main>
     <!-- 1 · anagrafica -->
     <section id="s1">
+      <div class="nota" id="banner-rinnovo" style="display:none"><b>Rinnovo del contratto</b>
+        I suoi dati e quelli dell'immobile sono già compilati dal contratto precedente.
+        Li controlli e corregga solo ciò che è cambiato (per esempio l'IBAN o l'indirizzo):
+        poi carichi il documento d'identità, legga il nuovo contratto e firmi.</div>
       <h2>I suoi dati</h2>
       <p class="occhio">Servono a intestare il contratto e agli adempimenti fiscali che Houzly
         cura per suo conto. Sono separati perché così li richiedono i modelli
@@ -365,7 +369,7 @@ canvas{display:block;width:100%;height:190px;touch-action:none;cursor:crosshair}
       <p class="occhio">Può fotografarli direttamente con il telefono. Le immagini vengono
         ridotte automaticamente prima dell'invio.</p>
       <div id="documenti"></div>
-      <div class="nota"><b>Quali servono per firmare</b>
+      <div class="nota" id="nota-documenti"><b>Quali servono per firmare</b>
         Il documento d'identità, fronte e retro, di <b>ogni titolare</b> e la visura
         catastale. Il documento identifica chi sottoscrive e chi è rappresentato, la
         visura ci permette di verificare la proprietà. In comproprietarietà può
@@ -462,7 +466,7 @@ canvas{display:block;width:100%;height:190px;touch-action:none;cursor:crosshair}
           <div class="riga"><b>Impronta SHA-256</b><span id="fine-hash"
             style="font-size:11px;font-family:ui-monospace,monospace"></span></div>
         </div>
-        <p class="aiuto" style="margin-top:20px">Ci occupiamo noi dei prossimi passi.
+        <p class="aiuto" style="margin-top:20px" id="fine-nota">Ci occupiamo noi dei prossimi passi.
           La contatteremo per organizzare foto e apertura dell'attività.</p>
       </div>
     </section>
@@ -549,6 +553,7 @@ async function avvia(){
     }
 
     document.getElementById('rif').textContent = d.pratica.riferimento;
+    if(d.pratica.rinnovo) preparaRinnovo();
     // creaClausole PRIMA di riempiCampi: quest'ultima ripristina le spunte
     // salvate, e le checkbox devono già esistere nel DOM.
     creaDocumenti();
@@ -561,6 +566,24 @@ async function avvia(){
   }catch(e){
     blocca('Errore di collegamento','Controlli la connessione e ricarichi la pagina.');
   }
+}
+
+/**
+ * Rinnovo: i dati arrivano già compilati dall'anagrafica e la visura l'abbiamo
+ * dal contratto precedente, quindi diventa facoltativa. Il documento
+ * d'identità resta obbligatorio: identifica chi firma oggi e può essere
+ * scaduto nel frattempo.
+ */
+function preparaRinnovo(){
+  document.getElementById('banner-rinnovo').style.display = 'block';
+  const v = DOC_IMMOBILE.find(d => d.tipo === 'visura');
+  if(v){ v.obbl = false; v.desc = 'Già in nostro possesso: la carichi solo se è cambiata'; }
+  document.getElementById('nota-documenti').innerHTML = '<b>Cosa serve per firmare il rinnovo</b>'
+    + 'Il documento d\u2019identità, fronte e retro, di <b>ogni titolare</b>: identifica chi '
+    + 'firma oggi. Visura, planimetria e conformità impianti le abbiamo già dal contratto '
+    + 'precedente: le carichi solo se sono cambiate.';
+  document.getElementById('fine-nota').textContent =
+    'Il rinnovo è in vigore da oggi e sostituisce il contratto precedente. Non deve fare altro.';
 }
 
 function bloccaPerErrore(codice){
@@ -1023,7 +1046,9 @@ function riempiRiepilogo(){
     ['Immobile', [d.immobile.tipoVia, d.immobile.viaNome, d.immobile.civico]
         .filter(Boolean).join(' ') + (d.immobile.comune ? ', ' + d.immobile.comune : '')],
     ['Commissione di gestione', stato.pratica.condizioni.commissione],
+    ['Durata', stato.pratica.condizioni.durata],
   ];
+  if(stato.pratica.rinnovo) righe.unshift(['Tipo', 'Rinnovo del contratto in essere']);
   const acc=[];
   if(stato.pratica.condizioni.verde) acc.push('gestione del verde');
   if(stato.pratica.condizioni.piscina) acc.push('gestione della piscina');
