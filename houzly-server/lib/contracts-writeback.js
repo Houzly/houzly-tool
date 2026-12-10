@@ -1,1523 +1,1160 @@
 /**
- * Contratti — router Express.
+ * Contratti — write-back nelle anagrafiche.
  *
- * Due router separati, montati diversamente in server.js:
- *   createContractsAdminRouter   → /api/contracts, dietro requireAdminAuth
- *   createContractsPublicRouter  → /api/sign, senza auth (protetto dal token)
+ * Alla firma, e solo alla firma, i dati che il proprietario ha inserito nel
+ * form entrano in `DB.proprietari` e `DB.proprieta`, che sono le sorgenti di
+ * DAC7, CU e 770. Prima della firma non si scrive nulla: un'anagrafica
+ * aggiornata da una bozza mai conclusa sporcherebbe gli adempimenti con dati
+ * che nessuno ha confermato.
  *
- * Le dipendenze arrivano dall'esterno (stesso schema di createOnboardingRouter)
- * per non duplicare client R2, Resend e validatori già istanziati in server.js.
- */
-
-const express = require('express');
-const { getTemplate, VERSIONE_ATTIVA } = require('../templates');
-const { risolviTemplate, generaPdf, nomeMandante, clausolePratica, dataIt } = require('./pdf-generator');
-const store = require('./contracts-store');
-const {
-  applicaWriteBack, campiFiscaliMancanti, anteprimaEliminazione, eliminaScritture,
-  anteprimaPulizia, applicaPulizia, datiRinnovo,
-} = require('./contracts-writeback');
-
-/** Sede di Houzly: luogo di conclusione di ogni contratto. */
-const LUOGO_FIRMA_STANDARD = 'Terranuova Bracciolini';
-
-/** Giorni di validità del link di firma. */
-const GIORNI_VALIDITA = 30;
-
-/** Tetto per singolo allegato (byte decodificati). */
-const MAX_ALLEGATO_BYTE = 8 * 1024 * 1024;
-
-// 'documento' resta ammesso per le pratiche aperte prima della v1.8, che
-// avevano un unico caricamento invece di fronte e retro.
-const TIPI_ALLEGATO = [
-  'visura', 'planimetria', 'conformita',
-  'documento', 'documento_fronte', 'documento_retro', 'altro',
-];
-
-/**
- * Allegati senza i quali non si firma.
- * documento fronte/retro → identifica il firmatario, con scadenza e rilascio
- *                          leggibili sul retro
- * visura                 → verifica titolarità e dati catastali dichiarati
- */
-const ALLEGATI_OBBLIGATORI = ['documento_fronte', 'documento_retro', 'visura'];
-
-/* ── Documenti d'identità: uno per ogni titolare ───────────────────────
+ * Due regole che governano tutto il file:
  *
- * Non basta il documento di chi firma. Chi firma dichiara di agire anche
- * in nome degli altri comproprietari (premessa a-bis), e quella
- * dichiarazione va verificata: senza il documento di ciascuno non si sa
- * se le persone indicate in visura sono davvero quelle dichiarate, né si
- * possono controllare i codici fiscali che finiscono in CU e DAC7.
+ * 1. Si scrive solo ciò che ha un valore. Un campo lasciato vuoto dal
+ *    proprietario non azzera quello che l'anagrafica già conosce: la firma
+ *    può arricchire o correggere, mai cancellare.
  *
- * Il soggetto è `mandante` oppure `cp<indice>` (cp0, cp1, …) secondo la
- * posizione nell'array `comproprietari`. Un allegato senza `soggetto` è
- * del mandante: è così che restano validi gli allegati delle pratiche
- * caricate prima di questa modifica.
+ * 2. Si aggiornano i singoli campi, non il documento intero. Lo stato vive in
+ *    un unico documento Mongo condiviso con il resto dell'applicazione: un
+ *    salvataggio completo sovrascriverebbe qualunque modifica fatta altrove
+ *    fra la lettura e la scrittura.
  */
-const SOGGETTO_MANDANTE = 'mandante';
 
-function etichettaSoggetto(soggetto, caso) {
-  if (soggetto === SOGGETTO_MANDANTE) {
-    const m = caso.mandante || {};
-    const nome = m.tipoSoggetto === 'azienda'
-      ? [m.legaleRapp, m.ragioneSociale && `(${m.ragioneSociale})`].filter(Boolean).join(' ')
-      : [m.nome, m.cognome].filter(Boolean).join(' ');
-    return nome || 'Firmatario';
-  }
-  const i = Number(String(soggetto).slice(2));
-  const c = (caso.comproprietari || [])[i] || {};
-  return [c.nome, c.cognome].filter(Boolean).join(' ') || `Comproprietario ${i + 1}`;
+const COLLEZIONE_STATO = 'db';
+const DOC_STATO = 'main';
+
+async function statoCol(getDb) {
+  const db = await getDb();
+  return db.collection(COLLEZIONE_STATO);
 }
 
-/** Elenco dei documenti d'identità attesi, uno per titolare. */
-function documentiRichiesti(caso) {
-  const elenco = [{
-    soggetto: SOGGETTO_MANDANTE,
-    etichetta: etichettaSoggetto(SOGGETTO_MANDANTE, caso),
-    tipi: ['documento_fronte', 'documento_retro'],
-  }];
-  (caso.comproprietari || []).forEach((c, i) => {
-    // Una riga appena aggiunta e ancora vuota non richiede niente: il
-    // documento si chiede quando c'è una persona a cui attribuirlo.
-    if (!c || (!c.nome && !c.cognome)) return;
-    const soggetto = `cp${i}`;
-    elenco.push({
-      soggetto,
-      etichetta: etichettaSoggetto(soggetto, caso),
-      tipi: ['documento_fronte', 'documento_retro'],
-    });
-  });
-  return elenco;
+/** Identificatore nello stesso formato usato dal frontend. */
+function nuovoId() {
+  return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 }
 
-/** Soggetto di un allegato, con il ripiego per le pratiche di prima. */
-function soggettoAllegato(a) {
-  return a && a.soggetto ? a.soggetto : SOGGETTO_MANDANTE;
+const vuoto = (v) => v === undefined || v === null || String(v).trim() === '';
+const testo = (v) => (vuoto(v) ? '' : String(v).trim());
+const maiuscolo = (v) => testo(v).toUpperCase();
+const ibanPulito = (v) => maiuscolo(v).replace(/\s+/g, '');
+
+/** Scrive la coppia solo se il valore c'è: le regole 1 e 2 stanno qui. */
+function poni(destinazione, chiave, valore) {
+  if (!vuoto(valore)) destinazione[chiave] = valore;
 }
 
-const chiave = (v) => String(v || '').replace(/\s+/g, ' ').trim().toUpperCase();
+/* ------------------------------------------------------------------ *
+ * Dati ricavati dal codice fiscale
+ * ------------------------------------------------------------------ */
 
 /**
- * Il documento caricato è davvero di chi occupa oggi quella posizione?
+ * Sesso, data di nascita e codice Belfiore letti dal codice fiscale.
  *
- * `cp0`, `cp1` … sono posizioni nell'elenco, e l'elenco si può riordinare:
- * se il proprietario rimuove il primo comproprietario, il secondo scala al
- * suo posto e si ritroverebbe il documento di un altro. Al caricamento si
- * registra quindi anche a chi apparteneva — codice fiscale se c'è, altrimenti
- * nome e cognome — e qui si verifica che corrisponda ancora. Se non
- * corrisponde il documento non vale e va chiesto di nuovo: meglio una
- * richiesta in più che un'identità sbagliata agli atti.
+ * Il codice Belfiore (campo 8 della CU, "Codice Comune cat." in anagrafica)
+ * non si chiede a nessuno: nessun proprietario lo conosce e nessun modulo
+ * ragionevole lo domanda. Ma sta dentro al codice fiscale, che è
+ * obbligatorio, insieme a sesso e data di nascita. Ricavarlo qui è l'unico
+ * modo perché quel campo non resti vuoto per sempre — ed è esattamente la
+ * fonte che usa l'Agenzia delle Entrate.
+ *
+ * Gestisce l'omocodia: quando due persone otterrebbero lo stesso codice,
+ * alcune cifre vengono sostituite da lettere secondo una tabella fissa, e
+ * una lettura ingenua darebbe una data senza senso.
  */
-function combaciaSoggetto(allegato, persona) {
-  if (!allegato.soggettoCf && !allegato.soggettoNome) return true; // caricato prima di questo controllo
-  if (allegato.soggettoCf && chiave(persona.cf)) {
-    return chiave(allegato.soggettoCf) === chiave(persona.cf);
+const OMOCODIA = { L: '0', M: '1', N: '2', P: '3', Q: '4', R: '5', S: '6', T: '7', U: '8', V: '9' };
+const MESI_CF = { A: 1, B: 2, C: 3, D: 4, E: 5, H: 6, L: 7, M: 8, P: 9, R: 10, S: 11, T: 12 };
+
+function cifra(carattere) {
+  if (/\d/.test(carattere)) return carattere;
+  return OMOCODIA[carattere] !== undefined ? OMOCODIA[carattere] : null;
+}
+
+function datiDaCodiceFiscale(cfGrezzo) {
+  const cf = maiuscolo(cfGrezzo).replace(/\s+/g, '');
+  if (!/^[A-Z]{6}\d{2}[A-Z]\d{2}[A-Z]\d{3}[A-Z]$/.test(cf.replace(/[LMNPQRSTUV]/g, (c, i) =>
+    [6, 7, 9, 10, 12, 13, 14].includes(i) ? OMOCODIA[c] : c))) {
+    // Non è un codice fiscale di persona fisica: niente da ricavare.
+    if (cf.length !== 16) return {};
   }
-  if (allegato.soggettoNome) {
-    return chiave(allegato.soggettoNome) === chiave(`${persona.nome || ''} ${persona.cognome || ''}`);
-  }
-  return true;
-}
 
-/** La persona che occupa una posizione: `mandante` oppure `cp<indice>`. */
-function personaDelSoggetto(soggetto, caso) {
-  if (soggetto === SOGGETTO_MANDANTE) return caso.mandante || {};
-  return (caso.comproprietari || [])[Number(String(soggetto).slice(2))] || {};
-}
+  const num = (i) => cifra(cf[i]);
+  const aa = [num(6), num(7)];
+  const gg = [num(9), num(10)];
+  const mese = MESI_CF[cf[8]];
+  if (aa.includes(null) || gg.includes(null) || !mese) return {};
 
-/**
- * Allegati che mancano per poter firmare: i documenti di ciascun titolare
- * più la visura, che è una sola per immobile e non appartiene a nessuno.
- */
-function allegatiMancanti(caso) {
-  const allegati = caso.allegati || [];
-  // 'documento' singolo delle pratiche pre-v1.8 vale come fronte e retro.
-  const vecchioUnico = allegati.some(
-    (a) => a.tipo === 'documento' && soggettoAllegato(a) === SOGGETTO_MANDANTE
-  );
-  const mancanti = [];
+  let giorno = parseInt(gg.join(''), 10);
+  const sesso = giorno > 40 ? 'F' : 'M';
+  if (giorno > 40) giorno -= 40;
+  if (giorno < 1 || giorno > 31) return {};
 
-  for (const d of documentiRichiesti(caso)) {
-    const persona = personaDelSoggetto(d.soggetto, caso);
-    for (const tipo of d.tipi) {
-      const trovato = allegati.some(
-        (a) => a.tipo === tipo && soggettoAllegato(a) === d.soggetto && combaciaSoggetto(a, persona)
-      );
-      if (trovato) continue;
-      if (vecchioUnico && d.soggetto === SOGGETTO_MANDANTE) continue;
-      mancanti.push({ soggetto: d.soggetto, etichetta: d.etichetta, tipo });
-    }
-  }
-  // Nel rinnovo la visura l'abbiamo già dal contratto precedente e l'immobile
-  // è lo stesso: si chiede di nuovo solo il documento d'identità, che può
-  // essere scaduto e identifica chi firma oggi.
-  if (!caso.rinnovo && !(caso.allegati || []).some((a) => a.tipo === 'visura')) {
-    mancanti.push({ soggetto: null, etichetta: 'Immobile', tipo: 'visura' });
-  }
-  return mancanti;
-}
+  // Secolo: il codice fiscale porta solo due cifre. Si sceglie il 1900
+  // salvo che l'anno nel 2000 dia una persona di almeno diciotto anni —
+  // un minore non può essere parte di un contratto di mandato.
+  const annoCorrente = new Date().getFullYear();
+  const aaNum = parseInt(aa.join(''), 10);
+  const anno = aaNum <= (annoCorrente % 100) - 18 ? 2000 + aaNum : 1900 + aaNum;
 
-/**
- * Campi anagrafici, separati e non accorpati.
- * È l'anagrafica che li vuole così — DAC7, CU e il 770 leggono `nome` e
- * `cognome` distinti, `via`/`cap`/`comune`/`provincia` distinti — e spezzare
- * a posteriori una stringa unica funziona quasi sempre, che in un file
- * destinato all'Agenzia delle Entrate non basta.
- */
-const CAMPI_COMPROPRIETARIO = [
-  'nome', 'cognome', 'sesso', 'dataNascita', 'comuneNascita', 'provNascita',
-  'cf', 'via', 'cap', 'comune', 'provincia', 'email', 'iban', 'quota',
-];
-
-const CAMPI_MANDANTE = [
-  // persona fisica
-  'nome', 'cognome', 'sesso', 'dataNascita', 'comuneNascita', 'provNascita', 'cf',
-  // azienda
-  'ragioneSociale', 'piva', 'legaleRapp', 'sdi',
-  // comuni
-  'via', 'cap', 'comune', 'provincia', 'email', 'pec', 'telefono', 'iban', 'quota',
-  // deciso da Houzly alla creazione, non dal proprietario
-  'tipoSoggetto',
-];
-
-const CAMPI_IMMOBILE = [
-  'nome', 'tipoVia', 'viaNome', 'civico', 'scala', 'interno', 'piano',
-  'cap', 'comune', 'provincia',
-  'catComune', 'catFoglio', 'catPart', 'catSub', 'catCat', 'cin',
-];
-
-/** Condizioni economiche e clausole variabili: le fissa Houzly alla creazione. */
-const CAMPI_CONDIZIONI = [
-  'commissione', 'compensoPerc', 'regimeIva', 'regimeIvaCodice', 'ritenuta',
-  'durata', 'durataAnni', 'preavvisoRecesso', 'sogliaSpesa', 'pattuizioni',
-  'verde', 'piscina', 'scadenzaFissa', 'articoliAggiuntivi',
-];
-
-/** Massimo di articoli aggiuntivi per contratto, e lunghezze ammesse. */
-const MAX_ARTICOLI = 12;
-
-/**
- * Articoli aggiuntivi dell'art. 20: titolo, testo e se vanno approvati con la
- * seconda firma. Si tengono solo quelli con un testo; il resto è rumore.
- */
-function normalizzaArticoli(lista) {
-  if (!Array.isArray(lista)) return [];
-  return lista
-    .map((a) => ({
-      titolo: String((a && a.titolo) || '').trim().slice(0, 150),
-      testo: String((a && a.testo) || '').trim().slice(0, 4000),
-      vessatoria: !!(a && a.vessatoria),
-    }))
-    .filter((a) => a.testo)
-    .slice(0, MAX_ARTICOLI);
-}
-
-/** Data di scadenza fissa: solo AAAA-MM-GG valida, altrimenti nessuna. */
-function normalizzaScadenza(v) {
-  const s = String(v || '').trim();
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return null;
-  const d = new Date(s + 'T00:00:00Z');
-  return Number.isNaN(d.getTime()) ? null : s;
-}
-
-/** Il tipo soggetto arriva dal backoffice: il proprietario non lo cambia. */
-const CAMPI_MANDANTE_CLIENTE = CAMPI_MANDANTE.filter((c) => c !== 'tipoSoggetto');
-
-const PAROLE_PERC = {
-  10: 'dieci', 12: 'dodici', 15: 'quindici', 16: 'sedici', 18: 'diciotto', 20: 'venti',
-  22: 'ventidue', 24: 'ventiquattro', 25: 'venticinque', 26: 'ventisei', 28: 'ventotto',
-  30: 'trenta', 32: 'trentadue', 33: 'trentatré', 35: 'trentacinque', 38: 'trentotto',
-  40: 'quaranta',
-};
-const PAROLE_ANNI = { 1: 'uno', 2: 'due', 3: 'tre', 4: 'quattro', 5: 'cinque' };
-
-/**
- * Dalle scelte numeriche del backoffice ricava le formule che il contratto
- * stampa. La percentuale resta anche come numero, perché è quella che il
- * write-back porta in `houzly_perc`.
- */
-function normalizzaCondizioni(c = {}, template) {
-  const d = template.defaults;
-  const perc = c.compensoPerc != null && c.compensoPerc !== '' ? +c.compensoPerc : null;
-  const anni = c.durataAnni != null && c.durataAnni !== '' ? +c.durataAnni : 1;
-  const ivaEsclusa = c.regimeIvaCodice === 'esclusa';
-  const mesi = c.preavvisoRecesso != null && c.preavvisoRecesso !== ''
-    ? +c.preavvisoRecesso : 6;
-  const soglia = c.sogliaSpesa != null && c.sogliaSpesa !== '' ? +c.sogliaSpesa : 50;
-
-  const inLettere = (n, tabella) => (tabella[n] ? ` (${tabella[n]})` : '');
+  // Belfiore: quattro caratteri, una lettera e tre cifre (anche omocodiche).
+  const belfiore = cf[11] + [12, 13, 14].map(num).join('');
+  const codiceComune = /^[A-Z]\d{3}$/.test(belfiore) ? belfiore : '';
 
   return {
-    compensoPerc: perc,
-    commissione: perc != null
-      ? `${perc}%${PAROLE_PERC[perc] ? ` (${PAROLE_PERC[perc]} per cento)` : ''}`
-      : (c.commissione || d.commissione),
-    regimeIvaCodice: ivaEsclusa ? 'esclusa' : 'inclusa',
-    regimeIva: ivaEsclusa ? 'oltre IVA di legge (22%)' : 'IVA inclusa',
-    ritenuta: c.ritenuta !== undefined ? !!c.ritenuta : true,
-    durataAnni: anni,
-    durata: anni === 1 ? '1 (uno) anno' : `${anni}${inLettere(anni, PAROLE_ANNI)} anni`,
-    preavvisoRecesso: `${mesi}${inLettere(mesi, { 1:'uno',2:'due',3:'tre',4:'quattro',5:'cinque',6:'sei',9:'nove',12:'dodici' })} mesi`,
-    sogliaSpesa: `€ ${soglia.toFixed(2).replace('.', ',')}`,
-    pattuizioni: String(c.pattuizioni || '').trim().slice(0, 4000),
-    verde: !!c.verde,
-    piscina: !!c.piscina,
-    // Con una data fissa l'art. 4.1 dice "sino al …, senza rinnovo tacito"
-    // e la durata in anni non compare nel testo.
-    scadenzaFissa: normalizzaScadenza(c.scadenzaFissa),
-    articoliAggiuntivi: normalizzaArticoli(c.articoliAggiuntivi),
+    sesso,
+    dataNascita: `${anno}-${String(mese).padStart(2, '0')}-${String(giorno).padStart(2, '0')}`,
+    codiceComune,
   };
 }
 
-/** Copia solo i campi previsti: il client non decide cosa finisce in DB. */
-function filtra(oggetto, campiAmmessi) {
+/* ------------------------------------------------------------------ *
+ * Mappature: nostri campi → campi dell'anagrafica
+ * ------------------------------------------------------------------ */
+
+/**
+ * Proprietario. Persona fisica e azienda hanno campi diversi: l'azienda usa
+ * `ragione_sociale`, `piva` e `cf_az`, non `nome`/`cognome`/`cf`.
+ */
+function campiProprietario(m = {}, condizioni = {}) {
+  const azienda = m.tipoSoggetto === 'azienda';
   const out = {};
-  if (!oggetto || typeof oggetto !== 'object') return out;
-  for (const k of campiAmmessi) {
-    if (oggetto[k] !== undefined) out[k] = typeof oggetto[k] === 'string' ? oggetto[k].trim() : oggetto[k];
+
+  out.tipo = azienda ? 'azienda' : 'persona_fisica';
+
+  if (azienda) {
+    poni(out, 'ragione_sociale', testo(m.ragioneSociale));
+    poni(out, 'piva', testo(m.piva) || testo(m.cf));
+    poni(out, 'cf_az', maiuscolo(m.cf));
+    poni(out, 'legale_rapp', testo(m.legaleRapp));
+    poni(out, 'sdi', maiuscolo(m.sdi));
+  } else {
+    const da = datiDaCodiceFiscale(m.cf);
+    poni(out, 'nome', testo(m.nome));
+    poni(out, 'cognome', testo(m.cognome));
+    poni(out, 'cf', maiuscolo(m.cf));
+    poni(out, 'sesso', maiuscolo(m.sesso) || da.sesso);
+    poni(out, 'data_nascita', testo(m.dataNascita) || da.dataNascita);
+    poni(out, 'comune_nascita', testo(m.comuneNascita));
+    poni(out, 'prov_nascita', maiuscolo(m.provNascita));
+    // Belfiore di nascita, campo 8 della CU: non lo si chiede, sta nel CF.
+    poni(out, 'codice_comune', da.codiceComune);
   }
+
+  poni(out, 'via', testo(m.via));
+  poni(out, 'cap', testo(m.cap));
+  poni(out, 'comune', testo(m.comune));
+  poni(out, 'provincia', maiuscolo(m.provincia));
+  poni(out, 'email', testo(m.email));
+  poni(out, 'iban', ibanPulito(m.iban));
+
+  // Il profilo fiscale viene dalle condizioni decise da Houzly, non dal
+  // proprietario: sono le stesse che il contratto ha appena fissato.
+  if (condizioni.compensoPerc != null && !Number.isNaN(+condizioni.compensoPerc)) {
+    out.houzly_perc = +condizioni.compensoPerc;
+  }
+  if (condizioni.regimeIvaCodice) out.fisc_iva22 = condizioni.regimeIvaCodice === 'esclusa';
+  if (condizioni.ritenuta !== undefined) out.fisc_cedolare = !!condizioni.ritenuta;
+
   return out;
 }
 
-/** Vista pubblica della pratica: mai token, hash o dati interni. */
-function vistaPubblica(caso) {
-  return {
-    riferimento: caso.riferimento,
-    stato: caso.stato,
-    nomeStruttura: caso.nomeStruttura || null,
-    mandante: caso.mandante || {},
-    immobile: caso.immobile || {},
-    comproprietari: caso.comproprietari || [],
-    pagamento: caso.pagamento || { modalita: 'unico' },
-    allegatiObbligatori: ALLEGATI_OBBLIGATORI,
-    documentiRichiesti: documentiRichiesti(caso),
-    allegatiMancanti: allegatiMancanti(caso),
-    allegati: (caso.allegati || []).map((a) => ({
-      tipo: a.tipo,
-      soggetto: soggettoAllegato(a),
-      // `valido: false` = caricato per una posizione che ora è di un'altra
-      // persona. Il modulo lo mostra come da rifare, non come fatto.
-      valido: combaciaSoggetto(a, personaDelSoggetto(soggettoAllegato(a), caso)),
-      nomeFile: a.nomeFile,
-      uploadedAt: a.uploadedAt,
-    })),
-    clausole1341: caso.clausole1341 || {},
-    clausoleRichieste: elencoClausole(caso),
-    // Al proprietario si mostra solo ciò che lo riguarda: non il regime IVA
-    // né il flag ritenuta, che sono scelte fiscali già risolte nel testo.
-    condizioni: {
-      commissione: caso.condizioni?.commissione,
-      durata: caso.condizioni?.scadenzaFissa
-        ? `fino al ${dataIt(caso.condizioni.scadenzaFissa)}, senza rinnovo tacito`
-        : caso.condizioni?.durata,
-      verde: !!caso.condizioni?.verde,
-      piscina: !!caso.condizioni?.piscina,
-    },
-    // Il modulo di firma lo usa per dire che è un rinnovo, che i dati sono
-    // già compilati e che la visura non serve.
-    rinnovo: caso.rinnovo ? { data: caso.rinnovo.data || null } : null,
-    tipoSoggetto: caso.mandante?.tipoSoggetto || 'persona_fisica',
-    firmato: caso.stato === 'firmata',
-    scadenzaAt: caso.scadenzaAt,
-  };
-}
-
-/** Stessa lista che finisce nel PDF: la calcola il generatore, per entrambi. */
-function elencoClausole(caso) {
-  const t = getTemplate(caso.templateVersione || VERSIONE_ATTIVA);
-  return clausolePratica(t, caso).map((c) => ({ key: c.key, label: c.label }));
+/**
+ * Indirizzo leggibile ricomposto dai campi strutturati.
+ * Il form manda `tipoVia`/`viaNome`/`civico`/`cap`/`comune`/`provincia`, ma
+ * l'anagrafica tiene anche un `indirizzo` in chiaro: è quello che si vede
+ * negli elenchi e che finisce nell'XML della DAC7, quindi va mantenuto.
+ */
+function componiIndirizzo(i = {}) {
+  if (!vuoto(i.indirizzo)) return testo(i.indirizzo);
+  const pezzi = (...v) => v.filter((x) => !vuoto(x)).map((x) => String(x).trim()).join(' ');
+  const strada = pezzi(i.tipoVia, i.viaNome, i.civico);
+  const localita = pezzi(i.cap, i.comune);
+  if (!strada && !localita) return '';
+  return [strada, localita].filter(Boolean).join(', ') +
+    (vuoto(i.provincia) ? '' : ` (${maiuscolo(i.provincia)})`);
 }
 
 /**
- * Sul contratto rinnovato, se era una pratica digitale, si annota chi l'ha
- * sostituito: la pagina Contratti lo mostra e non propone un secondo rinnovo.
- * La pratica vecchia resta "firmata": è un documento sottoscritto e quello
- * stato non cambia; si aggiunge solo il riferimento.
+ * Nome della proprietà. Senza, nell'elenco Proprietà comparirebbe una riga
+ * vuota e il proprietario non la riconoscerebbe. Si usa, in ordine: il nome
+ * dato all'immobile, il nome struttura indicato alla creazione della pratica,
+ * e in mancanza d'altro "Villa" più il comune. Resta modificabile a mano.
  */
-async function segnaPraticaRinnovata(getDb, caso) {
-  const vecchia = caso.rinnovo && caso.rinnovo.praticaRif;
-  if (!vecchia || vecchia === caso.riferimento) return;
-  const col = await store.cases(getDb);
-  await col.updateOne(
-    { riferimento: vecchia },
-    {
-      $set: { rinnovataDa: caso.riferimento, rinnovataIl: new Date().toISOString() },
-      $push: { audit: store.eventoAudit(`Contratto rinnovato dalla pratica ${caso.riferimento}`, null) },
-    }
-  );
+function nomeProprieta(i = {}, caso = {}) {
+  const n = testo(i.nome) || testo(caso.nomeStruttura);
+  if (n) return n;
+  const comune = testo(i.comune) || testo(i.catComune);
+  return comune ? `Villa ${comune}` : '';
 }
 
-/* ══════════════════════════════════════════════════════════════════ *
- * ROUTER ADMIN — /api/contracts
- * ══════════════════════════════════════════════════════════════════ */
+/** Immobile. `codice_comune` resta escluso: è il codice Belfiore, non lo sa il proprietario. */
+function campiProprieta(i = {}, ownerId, caso = {}) {
+  const out = {};
+  poni(out, 'nome', nomeProprieta(i, caso));
+  poni(out, 'indirizzo', componiIndirizzo(i));
+  poni(out, 'cin', maiuscolo(i.cin));
+  poni(out, 'cat_comune', testo(i.catComune));
+  poni(out, 'cat_foglio', testo(i.catFoglio));
+  poni(out, 'cat_part', testo(i.catPart));
+  poni(out, 'cat_sub', testo(i.catSub));
+  poni(out, 'cat_cat', maiuscolo(i.catCat));
+  poni(out, 'tipo_via', testo(i.tipoVia));
+  poni(out, 'via_nome', testo(i.viaNome));
+  poni(out, 'n_civico', testo(i.civico));
+  poni(out, 'scala', testo(i.scala));
+  poni(out, 'interno', testo(i.interno));
+  poni(out, 'piano', testo(i.piano));
 
-function createContractsAdminRouter(deps) {
-  const { getDb, resend, r2GetSignedUrl, r2Delete, APP_BASE_URL } = deps;
-  const router = express.Router();
-
-  // POST /api/contracts — crea la pratica e invia l'invito
-  router.post('/', async (req, res) => {
-    try {
-      const {
-        email, nomeStruttura, ownerId, propertyId,
-        condizioni, mandante, immobile, comproprietari, inviaSubito, rinnovo,
-      } = req.body || {};
-      if (!email || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
-        return res.status(400).json({ ok: false, error: 'email_non_valida' });
-      }
-
-      /* — rinnovo —
-       * Si parte dall'anagrafica: proprietario, immobile e comproprietari del
-       * contratto in vigore arrivano già compilati nel modulo di firma. Le
-       * condizioni invece sono quelle decise ora nel backoffice. */
-      let base = null;
-      if (rinnovo && rinnovo.contrattoId) {
-        base = await datiRinnovo(getDb, String(rinnovo.contrattoId), {
-          propertyId: propertyId || null,
-          tipoSoggetto: mandante && mandante.tipoSoggetto,
-        });
-        if (!base) return res.status(404).json({ ok: false, error: 'contratto_da_rinnovare_non_trovato' });
-
-        // Un rinnovo alla volta per lo stesso contratto: due link aperti
-        // porterebbero a due firme che si sostituiscono a vicenda.
-        const aperta = await (await store.cases(getDb)).findOne({
-          'rinnovo.contrattoId': base.rinnovo.contrattoId,
-          stato: { $in: ['bozza', 'inviata', 'in_compilazione'] },
-        }, { projection: { riferimento: 1 } });
-        if (aperta) {
-          return res.status(409).json({ ok: false, error: 'rinnovo_gia_in_corso', riferimento: aperta.riferimento });
-        }
-        if (base.contratto.stato === 'rinnovato') {
-          return res.status(409).json({ ok: false, error: 'contratto_gia_rinnovato', da: base.contratto.rinnovato_da });
-        }
-      }
-
-      const template = getTemplate(VERSIONE_ATTIVA);
-      const { token, tokenHash } = store.generaToken();
-      const riferimento = await store.prossimoRiferimento(getDb);
-
-      const caso = {
-        riferimento,
-        stato: 'bozza',
-        email: String(email).trim().toLowerCase(),
-        nomeStruttura: nomeStruttura || (base && base.nomeStruttura) || null,
-        // Legame con l'anagrafica: è su questi id che scriverà il write-back
-        // alla firma. Vuoti per un cliente nuovo: i record si creano allora.
-        ownerId: (base && base.ownerId) || ownerId || null,
-        propertyId: (base && base.propertyId) || propertyId || null,
-        rinnovo: base ? base.rinnovo : null,
-        templateVersione: VERSIONE_ATTIVA,
-        tokenHash,
-        scadenzaAt: new Date(Date.now() + GIORNI_VALIDITA * 86400000).toISOString(),
-        condizioni: normalizzaCondizioni(condizioni, template),
-        // Nel rinnovo i dati dell'anagrafica fanno da base e quello che arriva
-        // dal backoffice (il tipo soggetto) ci va sopra.
-        mandante: filtra({ ...(base ? base.mandante : {}), ...(mandante || {}) }, CAMPI_MANDANTE),
-        immobile: filtra({ ...(base ? base.immobile : {}), ...(immobile || {}) }, CAMPI_IMMOBILE),
-        comproprietari: Array.isArray(comproprietari) && comproprietari.length
-          ? comproprietari.slice(0, 9).map((c) => filtra(c, CAMPI_COMPROPRIETARIO))
-          : (base ? base.comproprietari.slice(0, 9).map((c) => filtra(c, CAMPI_COMPROPRIETARIO)) : []),
-        pagamento: { modalita: 'unico' },
-        allegati: [],
-        clausole1341: {},
-        firme: {},
-        pdfFinale: null,
-        templateSnapshot: null,
-        audit: [store.eventoAudit(
-          base
-            ? `Pratica di rinnovo creata dal backoffice (contratto ${base.rinnovo.praticaRif || 'del ' + (dataIt(base.rinnovo.data) || '?')})`
-            : 'Pratica creata dal backoffice',
-          null
-        )],
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      };
-
-      const col = await store.cases(getDb);
-      await col.insertOne(caso);
-
-      const link = `${APP_BASE_URL}/firma.html?t=${token}`;
-      let inviata = false;
-
-      if (inviaSubito !== false) {
-        const esito = await inviaInvito({ resend, email: caso.email, link, caso, baseUrl: APP_BASE_URL });
-        if (esito.success) {
-          inviata = true;
-          await col.updateOne(
-            { riferimento },
-            {
-              $set: { stato: 'inviata', updatedAt: new Date().toISOString() },
-              $push: { audit: store.eventoAudit(`Invito inviato a ${caso.email}`, null) },
-            }
-          );
-        } else {
-          await store.pushAudit(getDb, { riferimento },
-            store.eventoAudit(`Invio invito FALLITO: ${esito.error}`, null));
-        }
-      }
-
-      // Il token in chiaro esce da qui una volta sola: non è più recuperabile
-      // dal database. Se l'email non parte, si usa questo link o si rigenera.
-      res.json({ ok: true, riferimento, link, emailInviata: inviata, stato: inviata ? 'inviata' : 'bozza' });
-    } catch (e) {
-      console.error('[contracts/create]', e);
-      res.status(500).json({ ok: false, error: e.message });
-    }
-  });
-
-  // GET /api/contracts/anagrafiche — elenco ridotto per le tendine
-  //
-  // Non si usa /api/db: quello restituisce l'intero documento di stato, che
-  // pesa, e qui servono solo nome e id. Su Render la banda è una risorsa
-  // contata, quindi passa solo ciò che serve a riempire due select.
-  router.get('/anagrafiche', async (req, res) => {
-    try {
-      const db = await getDb();
-      const stato = await db.collection('db').findOne(
-        { _id: 'main' },
-        { projection: { proprietari: 1, proprieta: 1, contratti: 1 } }
-      );
-      if (!stato) return res.json({ ok: true, proprietari: [], proprieta: [], contratti: [] });
-
-      const proprietari = (stato.proprietari || []).map((o) => ({
-        id: o.id,
-        tipo: o.tipo || 'persona_fisica',
-        etichetta: o.tipo === 'azienda'
-          ? (o.ragione_sociale || '(senza ragione sociale)')
-          : [o.cognome, o.nome].filter(Boolean).join(' ') || '(senza nome)',
-        email: o.email || '',
-        houzlyPerc: o.houzly_perc != null ? o.houzly_perc : null,
-        ivaEsclusa: !!o.fisc_iva22,
-        ritenuta: o.fisc_cedolare !== false,
-      })).sort((a, b) => a.etichetta.localeCompare(b.etichetta, 'it'));
-
-      const proprieta = (stato.proprieta || []).map((p) => ({
-        id: p.id,
-        nome: p.nome || '(senza nome)',
-        ownerId: p.proprietario_id || null,
-        indirizzo: p.indirizzo || '',
-      })).sort((a, b) => a.nome.localeCompare(b.nome, 'it'));
-
-      // Contratti, per il rinnovo: solo i campi che servono a riconoscerli e
-      // a ripartire dalle loro condizioni. Anche quelli cartacei, travasati
-      // dall'archivio: sono quelli che si rinnovano per primi.
-      const contratti = (stato.contratti || []).map((k) => ({
-        id: k.id,
-        ownerId: k.owner_id || null,
-        propIds: k.prop_ids || [],
-        perc: k.perc != null ? k.perc : null,
-        iva: k.iva || 'inclusa',
-        ritenuta: k.ritenuta !== false,
-        durata: k.durata || 1,
-        preavviso: k.preavviso || 6,
-        soglia: k.soglia != null ? k.soglia : 50,
-        extra: k.extra || '',
-        data: k.data || null,
-        praticaRif: k.pratica_rif || null,
-        stato: k.stato || '',
-        rinnovatoDa: k.rinnovato_da || null,
-        verde: !!k.verde,
-        piscina: !!k.piscina,
-        scadenzaFissa: k.scadenza_fissa || null,
-        articoliAggiuntivi: k.articoli_aggiuntivi || [],
-      }));
-
-      res.json({ ok: true, proprietari, proprieta, contratti });
-    } catch (e) {
-      console.error('[contracts/anagrafiche]', e);
-      res.status(500).json({ ok: false, error: e.message });
-    }
-  });
-
-  // GET /api/contracts — elenco
-  router.get('/', async (req, res) => {
-    try {
-      const col = await store.cases(getDb);
-      const filtro = {};
-      if (req.query.stato) filtro.stato = req.query.stato;
-      const lista = await col
-        .find(filtro, {
-          projection: { tokenHash: 0, templateSnapshot: 0, 'firme.contratto.dataUrl': 0, 'firme.clausole.dataUrl': 0 },
-        })
-        .sort({ createdAt: -1 })
-        .limit(Math.min(parseInt(req.query.limit || '100', 10), 500))
-        .toArray();
-      res.json({ ok: true, pratiche: lista });
-    } catch (e) {
-      res.status(500).json({ ok: false, error: e.message });
-    }
-  });
-
-  // GET /api/contracts/:riferimento — dettaglio
-  /* — pulizia dei residui —
+  /* Compenso e IVA pattuiti: vanno scritti QUI, sull'immobile.
    *
-   * Registrate prima di /:riferimento: Express prende la prima rotta che
-   * combacia, e 'pulizia' su un solo segmento verrebbe scambiato per il
-   * riferimento di una pratica. */
-
-  /** Riferimenti delle pratiche che esistono ancora: tutto ciò che in
-   *  anagrafica ne cita uno diverso è un residuo. */
-  async function riferimentiVivi() {
-    const col = await store.cases(getDb);
-    const righe = await col.find({}, { projection: { riferimento: 1 } }).toArray();
-    return righe.map((r) => r.riferimento).filter(Boolean);
+   * `getEffectiveHouzlyConfig()` tratta la proprietà come fonte primaria e
+   * ripiega sul proprietario solo se questi campi sono nulli. Lasciandoli
+   * vuoti la scheda della proprietà mostra la casella del compenso in bianco
+   * e sotto la riga "Eredita dal Proprietario: 20%" — che è un ripiego, non
+   * il dato del contratto: basta cambiare la percentuale di default del
+   * proprietario e questo immobile seguirebbe, pur avendo un contratto che
+   * dice altro. Il form li tiene in sola lettura proprio perché li fissa il
+   * contratto. */
+  const c = caso.condizioni || {};
+  if (c.compensoPerc != null && !Number.isNaN(+c.compensoPerc)) {
+    out.houzly_perc = +c.compensoPerc;
   }
+  if (c.regimeIvaCodice) out.iva22_override = c.regimeIvaCodice === 'esclusa';
 
-  // GET /api/contracts/pulizia — cosa è rimasto appeso a pratiche sparite
-  router.get('/pulizia', async (req, res) => {
-    try {
-      res.json({ ok: true, anteprima: await anteprimaPulizia(getDb, await riferimentiVivi()) });
-    } catch (e) {
-      console.error('[contracts/pulizia]', e);
-      res.status(500).json({ ok: false, error: e.message });
-    }
-  });
-
-  // POST /api/contracts/pulizia — rimuove i residui scelti
-  router.post('/pulizia', async (req, res) => {
-    try {
-      const b = req.body || {};
-      if (b.conferma !== 'PULISCI') {
-        return res.status(400).json({ ok: false, error: 'conferma_mancante' });
-      }
-      const fatto = await applicaPulizia(getDb, await riferimentiVivi(), {
-        contratti: Array.isArray(b.contratti) ? b.contratti : [],
-        immobili: Array.isArray(b.immobili) ? b.immobili : [],
-        proprietari: Array.isArray(b.proprietari) ? b.proprietari : [],
-      });
-      console.log('[contracts/pulizia] ' + JSON.stringify(fatto));
-      res.json({ ok: true, ...fatto });
-    } catch (e) {
-      console.error('[contracts/pulizia]', e);
-      res.status(500).json({ ok: false, error: e.message });
-    }
-  });
-
-  router.get('/:riferimento', async (req, res) => {
-    try {
-      const col = await store.cases(getDb);
-      const caso = await col.findOne(
-        { riferimento: req.params.riferimento },
-        { projection: { tokenHash: 0 } }
-      );
-      if (!caso) return res.status(404).json({ ok: false, error: 'pratica_non_trovata' });
-      res.json({ ok: true, pratica: caso });
-    } catch (e) {
-      res.status(500).json({ ok: false, error: e.message });
-    }
-  });
-
-  // GET /api/contracts/:riferimento/allegati — elenco dei documenti raccolti
-  //
-  // Senza questa rotta i documenti d'identità sarebbero raggiungibili solo
-  // dall'email interna: se quella si perde, l'unica copia resta su R2 senza
-  // un modo per aprirla.
-  router.get('/:riferimento/allegati', async (req, res) => {
-    try {
-      const col = await store.cases(getDb);
-      const caso = await col.findOne({ riferimento: req.params.riferimento });
-      if (!caso) return res.status(404).json({ ok: false, error: 'pratica_non_trovata' });
-
-      const allegati = (caso.allegati || []).map((a, i) => ({
-        indice: i,
-        tipo: a.tipo,
-        nome: NOME_TIPO[a.tipo] || a.tipo,
-        soggetto: soggettoAllegato(a),
-        chi: a.soggettoNome || null,
-        valido: combaciaSoggetto(a, personaDelSoggetto(soggettoAllegato(a), caso)),
-        kb: Math.round((a.bytes || 0) / 1024),
-        caricatoIl: a.uploadedAt,
-      }));
-      res.json({ ok: true, riferimento: caso.riferimento, allegati });
-    } catch (e) {
-      res.status(500).json({ ok: false, error: e.message });
-    }
-  });
-
-  // GET /api/contracts/:riferimento/allegato/:indice — apre il documento
-  router.get('/:riferimento/allegato/:indice', async (req, res) => {
-    try {
-      const col = await store.cases(getDb);
-      const caso = await col.findOne({ riferimento: req.params.riferimento });
-      if (!caso) return res.status(404).json({ ok: false, error: 'pratica_non_trovata' });
-
-      const a = (caso.allegati || [])[Number(req.params.indice)];
-      if (!a || !a.r2Key) return res.status(404).json({ ok: false, error: 'allegato_non_trovato' });
-
-      const url = await r2GetSignedUrl(a.r2Key, 300);
-      res.redirect(url);
-    } catch (e) {
-      res.status(500).json({ ok: false, error: e.message });
-    }
-  });
-
-  // GET /api/contracts/:riferimento/eliminazione — cosa verrebbe cancellato
-  //
-  // Si mostra prima di chiedere conferma: "elimina il contratto" non dice se
-  // sparisce anche il proprietario, e una prova fatta su un proprietario
-  // vero non deve portarselo via.
-  router.get('/:riferimento/eliminazione', async (req, res) => {
-    try {
-      const col = await store.cases(getDb);
-      const caso = await col.findOne({ riferimento: req.params.riferimento });
-      if (!caso) return res.status(404).json({ ok: false, error: 'pratica_non_trovata' });
-      res.json({ ok: true, anteprima: await anteprimaEliminazione(getDb, caso) });
-    } catch (e) {
-      res.status(500).json({ ok: false, error: e.message });
-    }
-  });
-
-  // DELETE /api/contracts/:riferimento — elimina pratica, file e scritture
-  //
-  // Nasce per ripulire le prove, ma vale per qualsiasi pratica, quindi la
-  // conferma non è un sì: va rimandato indietro il riferimento esatto. Una
-  // pratica firmata è un documento sottoscritto, e questa è l'unica cosa che
-  // impedisce di cancellarla con un clic di troppo.
-  router.delete('/:riferimento', async (req, res) => {
-    try {
-      const col = await store.cases(getDb);
-      const caso = await col.findOne({ riferimento: req.params.riferimento });
-      if (!caso) return res.status(404).json({ ok: false, error: 'pratica_non_trovata' });
-
-      if ((req.body || {}).conferma !== caso.riferimento) {
-        return res.status(400).json({ ok: false, error: 'conferma_mancante' });
-      }
-
-      const scritture = await eliminaScritture(getDb, caso);
-
-      // Eliminando un rinnovo, la pratica che aveva sostituito torna quella in vigore.
-      if (caso.rinnovo && caso.rinnovo.praticaRif) {
-        await col.updateOne(
-          { riferimento: caso.rinnovo.praticaRif, rinnovataDa: caso.riferimento },
-          {
-            $unset: { rinnovataDa: '', rinnovataIl: '' },
-            $push: { audit: store.eventoAudit(`Rinnovo ${caso.riferimento} eliminato: contratto di nuovo in vigore`, null) },
-          }
-        );
-      }
-
-      // File su R2. Un fallimento qui non ferma l'eliminazione: resterebbe
-      // una pratica a metà, peggio di un file orfano nel bucket.
-      const chiavi = [
-        ...(caso.allegati || []).map((a) => a.r2Key),
-        caso.pdfFinale?.r2Key,
-      ].filter(Boolean);
-      let fileRimossi = 0;
-      if (typeof r2Delete === 'function') {
-        for (const k of chiavi) {
-          try { await r2Delete(k); fileRimossi += 1; } catch (e) {
-            console.error('[contracts/elimina] file non rimosso:', k, e.message);
-          }
-        }
-      }
-
-      await col.deleteOne({ _id: caso._id });
-
-      console.log(`[contracts/elimina] ${caso.riferimento} eliminata — ` +
-        `${fileRimossi}/${chiavi.length} file, scritture: ${JSON.stringify(scritture)}`);
-
-      res.json({
-        ok: true,
-        riferimento: caso.riferimento,
-        fileRimossi,
-        fileTotali: chiavi.length,
-        ...scritture,
-      });
-    } catch (e) {
-      console.error('[contracts/elimina]', e);
-      res.status(500).json({ ok: false, error: e.message });
-    }
-  });
-
-  // POST /api/contracts/:riferimento/write-back — riallinea le anagrafiche
-  //
-  // Il write-back gira alla firma, una volta sola. Serve poterlo rilanciare
-  // perché può essere fallito (Mongo non raggiungibile in quel momento) o
-  // essere girato quando ancora scriveva i comproprietari nel posto
-  // sbagliato. Rifare il contratto per rimediare non avrebbe senso: la firma
-  // è valida, è l'anagrafica che è rimasta indietro.
-  //
-  // Si può ripetere senza danni: il proprietario si riconosce dal codice
-  // fiscale, l'immobile dal CIN e la riga di contratto dal riferimento della
-  // pratica, quindi la seconda esecuzione aggiorna invece di duplicare.
-  // Niente viene cancellato: si scrivono solo i campi che hanno un valore.
-  router.post('/:riferimento/write-back', async (req, res) => {
-    try {
-      const col = await store.cases(getDb);
-      const caso = await col.findOne({ riferimento: req.params.riferimento });
-      if (!caso) return res.status(404).json({ ok: false, error: 'pratica_non_trovata' });
-      // Solo da una pratica firmata: i dati si alimentano quando il contratto
-      // è ufficiale, mai prima.
-      if (caso.stato !== 'firmata') {
-        return res.status(409).json({ ok: false, error: 'pratica_non_firmata', stato: caso.stato });
-      }
-
-      const esito = await applicaWriteBack(getDb, caso);
-      const mancanti = campiFiscaliMancanti(caso);
-      if (caso.rinnovo) await segnaPraticaRinnovata(getDb, caso);
-
-      /* Chi ha creato proprietario e immobile non si riscrive a ogni giro.
-       *
-       * Al secondo riallineamento quelle schede esistono già, quindi questa
-       * esecuzione riporta `ownerCreato: false` — ma a crearle era stata
-       * comunque questa pratica. Sovrascrivendo, l'eliminazione le
-       * crederebbe preesistenti e le lascerebbe in anagrafica. Una volta
-       * vero, resta vero. */
-      const prima = caso.writeBack || {};
-      const esitoUnito = {
-        ...esito,
-        ownerCreato: prima.ownerCreato || esito.ownerCreato,
-        propCreata: prima.propCreata || esito.propCreata,
-        copropsAggiunti: [
-          ...(prima.copropsAggiunti || []),
-          ...(esito.copropsAggiunti || []).filter(
-            (c) => !(prima.copropsAggiunti || []).some((p) => (p.cf || p.nome) === (c.cf || c.nome))
-          ),
-        ],
-      };
-
-      await col.updateOne(
-        { riferimento: caso.riferimento },
-        {
-          $set: { writeBack: { ...esitoUnito, eseguitoIl: new Date().toISOString(), rilanciato: true } },
-          $push: {
-            audit: store.eventoAudit(
-              `Anagrafiche riallineate a mano: ${esito.ownerCreato ? 'proprietario creato' : 'proprietario aggiornato'}, ` +
-              `${esito.propCreata ? 'immobile creato' : 'immobile aggiornato'}, ${esito.coprops} comproprietari`,
-              req
-            ),
-          },
-        }
-      );
-
-      console.log(`[contracts/write-back] ${caso.riferimento} → owner ${esito.ownerId}, prop ${esito.propertyId}`);
-      res.json({ ok: true, esito, campiFiscaliMancanti: mancanti });
-    } catch (e) {
-      console.error('[contracts/write-back]', e);
-      res.status(500).json({ ok: false, error: e.message });
-    }
-  });
-
-  // POST /api/contracts/:riferimento/rigenera-link — nuovo token, nuovo invito
-  router.post('/:riferimento/rigenera-link', async (req, res) => {
-    try {
-      const col = await store.cases(getDb);
-      const caso = await col.findOne({ riferimento: req.params.riferimento });
-      if (!caso) return res.status(404).json({ ok: false, error: 'pratica_non_trovata' });
-      if (caso.stato === 'firmata') return res.status(409).json({ ok: false, error: 'gia_firmata' });
-      if (caso.stato === 'annullata') return res.status(409).json({ ok: false, error: 'pratica_annullata' });
-
-      const { token, tokenHash } = store.generaToken();
-      const link = `${APP_BASE_URL}/firma.html?t=${token}`;
-      await col.updateOne(
-        { riferimento: caso.riferimento },
-        {
-          $set: {
-            tokenHash,
-            scadenzaAt: new Date(Date.now() + GIORNI_VALIDITA * 86400000).toISOString(),
-            stato: caso.stato === 'bozza' ? 'bozza' : 'inviata',
-            updatedAt: new Date().toISOString(),
-          },
-          $push: { audit: store.eventoAudit('Link rigenerato (token precedente invalidato)', null) },
-        }
-      );
-
-      const esito = await inviaInvito({ resend, email: caso.email, link, caso, baseUrl: APP_BASE_URL });
-      res.json({ ok: true, link, emailInviata: esito.success, erroreEmail: esito.error || null });
-    } catch (e) {
-      res.status(500).json({ ok: false, error: e.message });
-    }
-  });
-
-  // POST /api/contracts/:riferimento/annulla
-  router.post('/:riferimento/annulla', async (req, res) => {
-    try {
-      const col = await store.cases(getDb);
-      const caso = await col.findOne({ riferimento: req.params.riferimento });
-      if (!caso) return res.status(404).json({ ok: false, error: 'pratica_non_trovata' });
-      if (!store.puoTransire(caso.stato, 'annullata')) {
-        return res.status(409).json({ ok: false, error: `non_annullabile_da_stato_${caso.stato}` });
-      }
-      await col.updateOne(
-        { riferimento: caso.riferimento },
-        {
-          $unset: { tokenHash: '' },
-          $set: { stato: 'annullata', updatedAt: new Date().toISOString() },
-          $push: { audit: store.eventoAudit(`Pratica annullata${req.body?.motivo ? ': ' + req.body.motivo : ''}`, null) },
-        }
-      );
-      res.json({ ok: true });
-    } catch (e) {
-      res.status(500).json({ ok: false, error: e.message });
-    }
-  });
-
-  // GET /api/contracts/:riferimento/pdf — scarica il contratto firmato
-  router.get('/:riferimento/pdf', async (req, res) => {
-    try {
-      const col = await store.cases(getDb);
-      const caso = await col.findOne({ riferimento: req.params.riferimento });
-      if (!caso) return res.status(404).json({ ok: false, error: 'pratica_non_trovata' });
-      if (!caso.pdfFinale?.r2Key) return res.status(404).json({ ok: false, error: 'pdf_non_disponibile' });
-      const url = await r2GetSignedUrl(caso.pdfFinale.r2Key, 300);
-      res.redirect(url);
-    } catch (e) {
-      res.status(500).json({ ok: false, error: e.message });
-    }
-  });
-
-  // GET /api/contracts/:riferimento/anteprima — contratto allo stato attuale
-  //
-  // Serve a vedere dal backoffice cosa ha compilato il proprietario prima che
-  // firmi: il token del link non è recuperabile dal database, quindi senza
-  // questa route l'unico modo sarebbe chiedere il PDF a lui.
-  //
-  // Per una pratica già firmata rigenera dallo snapshot salvato, non dal
-  // template corrente: il documento deve restare quello che è stato firmato
-  // anche dopo un aggiornamento del contratto-tipo. Resta comunque una copia
-  // di cortesia — l'originale con valore è il PDF archiviato su R2, servito
-  // dalla route /pdf qui sopra.
-  router.get('/:riferimento/anteprima', async (req, res) => {
-    try {
-      const col = await store.cases(getDb);
-      const caso = await col.findOne({ riferimento: req.params.riferimento });
-      if (!caso) return res.status(404).json({ ok: false, error: 'pratica_non_trovata' });
-
-      const firmata = caso.stato === 'firmata';
-      const snapshot = firmata && caso.templateSnapshot
-        ? caso.templateSnapshot
-        : risolviTemplate(getTemplate(caso.templateVersione || VERSIONE_ATTIVA), caso);
-
-      const { buffer } = await generaPdf(snapshot, caso, { bozza: !firmata });
-
-      res.setHeader('Content-Type', 'application/pdf');
-      res.setHeader(
-        'Content-Disposition',
-        `inline; filename="${caso.riferimento}${firmata ? '' : '-bozza'}.pdf"`
-      );
-      res.send(buffer);
-    } catch (e) {
-      console.error('[contracts/anteprima]', e);
-      res.status(500).json({ ok: false, error: e.message });
-    }
-  });
-
-  return router;
+  if (ownerId) out.proprietario_id = ownerId;
+  return out;
 }
 
-/* ══════════════════════════════════════════════════════════════════ *
- * ROUTER PUBBLICO — /api/sign
- * ══════════════════════════════════════════════════════════════════ */
+/**
+ * Comproprietari.
+ * ATTENZIONE: in `coprops` la quota è una FRAZIONE (0.5 = 50%), mentre il
+ * form la raccoglie in percentuale. Senza la divisione il gestionale
+ * mostrerebbe 5000% e il controllo sulla somma delle quote fallirebbe.
+ */
+function campiCoproprietario(c = {}) {
+  const out = {};
+  // Dal codice fiscale si ricava ciò che il modulo non chiede o che il
+  // proprietario ha lasciato in bianco: così nella scheda del comproprietario
+  // non resta vuoto niente di utile a DAC7, CU e 770.
+  const da = datiDaCodiceFiscale(c.cf);
 
-function createContractsPublicRouter(deps) {
-  const { getDb, r2Upload, resend, validateTaxCode, r2GetSignedUrl } = deps;
-  const router = express.Router();
+  poni(out, 'nome', testo(c.nome));
+  poni(out, 'cognome', testo(c.cognome));
+  poni(out, 'cf', maiuscolo(c.cf));
+  poni(out, 'sesso', maiuscolo(c.sesso) || da.sesso);
+  poni(out, 'data_nascita', testo(c.dataNascita) || da.dataNascita);
+  poni(out, 'comune_nascita', testo(c.comuneNascita));
+  poni(out, 'prov_nascita', maiuscolo(c.provNascita));
+  poni(out, 'codice_comune', da.codiceComune);
+  poni(out, 'via', testo(c.via));
+  poni(out, 'cap', testo(c.cap));
+  poni(out, 'comune', testo(c.comune));
+  poni(out, 'provincia', maiuscolo(c.provincia));
+  poni(out, 'email', testo(c.email));
+  poni(out, 'iban', ibanPulito(c.iban));
 
-  /** Carica la pratica dal token e blocca scadute, annullate, inesistenti. */
-  async function caricaCaso(req, res, next) {
-    try {
-      const token = req.params.token;
-      if (!token || token.length < 20) return res.status(404).json({ ok: false, error: 'link_non_valido' });
-      const caso = await store.trovaPerToken(getDb, token);
-      if (!caso) return res.status(404).json({ ok: false, error: 'link_non_valido' });
-      if (caso.stato === 'annullata') return res.status(410).json({ ok: false, error: 'pratica_annullata' });
-      if (store.scaduta(caso)) return res.status(410).json({ ok: false, error: 'link_scaduto' });
-      req.caso = caso;
-      next();
-    } catch (e) {
-      res.status(500).json({ ok: false, error: e.message });
-    }
-  }
+  const q = parseFloat(String(c.quota || '').replace(',', '.'));
+  if (!Number.isNaN(q) && q > 0) out.perc = q / 100;
 
-  // GET /api/sign/:token — stato e dati già salvati
-  router.get('/:token', caricaCaso, async (req, res) => {
-    const caso = req.caso;
-    if (caso.stato === 'inviata') {
-      const col = await store.cases(getDb);
-      await col.updateOne(
-        { _id: caso._id },
-        {
-          $set: { stato: 'in_compilazione', updatedAt: new Date().toISOString() },
-          $push: { audit: store.eventoAudit('Link aperto dal destinatario', req) },
-        }
-      );
-      caso.stato = 'in_compilazione';
-    } else {
-      await store.pushAudit(getDb, { _id: caso._id }, store.eventoAudit('Pagina riaperta', req));
-    }
-    res.json({ ok: true, pratica: vistaPubblica(caso) });
-  });
-
-  // PATCH /api/sign/:token — salvataggio progressivo
-  router.patch('/:token', caricaCaso, async (req, res) => {
-    try {
-      const caso = req.caso;
-      if (caso.stato === 'firmata') return res.status(409).json({ ok: false, error: 'gia_firmata' });
-
-      const set = { updatedAt: new Date().toISOString() };
-      const mandante = filtra(req.body?.mandante, CAMPI_MANDANTE_CLIENTE);
-      const immobile = filtra(req.body?.immobile, CAMPI_IMMOBILE);
-      for (const [k, v] of Object.entries(mandante)) set[`mandante.${k}`] = v;
-      for (const [k, v] of Object.entries(immobile)) set[`immobile.${k}`] = v;
-
-      // I comproprietari si salvano in blocco: sono un elenco, non campi sparsi.
-      if (Array.isArray(req.body?.comproprietari)) {
-        set.comproprietari = req.body.comproprietari
-          .slice(0, 9)
-          .map((c) => filtra(c, CAMPI_COMPROPRIETARIO))
-          .filter((c) => c.nome || c.cognome || c.cf);
-      }
-      if (req.body?.pagamento?.modalita === 'unico' || req.body?.pagamento?.modalita === 'suddiviso') {
-        set['pagamento.modalita'] = req.body.pagamento.modalita;
-      }
-
-      if (req.body?.clausole1341 && typeof req.body.clausole1341 === 'object') {
-        for (const c of elencoClausole(caso)) {
-          if (req.body.clausole1341[c.key] !== undefined) {
-            set[`clausole1341.${c.key}`] = req.body.clausole1341[c.key] === true;
-          }
-        }
-      }
-
-      const col = await store.cases(getDb);
-      await col.updateOne({ _id: caso._id }, { $set: set });
-
-      // Il codice fiscale si valida ma non si blocca: alcuni mandanti sono
-      // società con sola P.IVA, e un falso negativo non deve fermare la firma.
-      let cfValido = null;
-      if (mandante.cfPiva && validateTaxCode) {
-        cfValido = mandante.cfPiva.length === 16 ? validateTaxCode(mandante.cfPiva) : null;
-      }
-
-      res.json({ ok: true, salvato: Object.keys(set).length - 1, cfValido });
-    } catch (e) {
-      res.status(500).json({ ok: false, error: e.message });
-    }
-  });
-
-  // POST /api/sign/:token/allegato — upload documento (base64)
-  router.post('/:token/allegato', caricaCaso, async (req, res) => {
-    try {
-      const caso = req.caso;
-      if (caso.stato === 'firmata') return res.status(409).json({ ok: false, error: 'gia_firmata' });
-
-      const { tipo, nomeFile, contentType, dataBase64 } = req.body || {};
-      if (!TIPI_ALLEGATO.includes(tipo)) return res.status(400).json({ ok: false, error: 'tipo_non_valido' });
-      if (!dataBase64) return res.status(400).json({ ok: false, error: 'file_mancante' });
-
-      // Soggetto a cui appartiene il documento. Si accetta solo un indice che
-      // corrisponde davvero a un comproprietario della pratica: altrimenti si
-      // archivierebbero documenti intestati a nessuno.
-      let soggetto = String((req.body || {}).soggetto || SOGGETTO_MANDANTE);
-      if (soggetto !== SOGGETTO_MANDANTE) {
-        const i = Number(soggetto.replace(/^cp/, ''));
-        const n = (caso.comproprietari || []).length;
-        if (!/^cp\d+$/.test(soggetto) || !Number.isInteger(i) || i < 0 || i >= n) {
-          return res.status(400).json({ ok: false, error: 'soggetto_non_valido' });
-        }
-      }
-
-      const buffer = Buffer.from(String(dataBase64).replace(/^data:[^;]+;base64,/, ''), 'base64');
-      if (!buffer.length) return res.status(400).json({ ok: false, error: 'file_illeggibile' });
-      if (buffer.length > MAX_ALLEGATO_BYTE) {
-        return res.status(413).json({ ok: false, error: 'file_troppo_grande', maxMB: MAX_ALLEGATO_BYTE / 1048576 });
-      }
-
-      const estensione = (nomeFile || '').split('.').pop()?.toLowerCase().slice(0, 5) || 'bin';
-      const suffisso = soggetto === SOGGETTO_MANDANTE ? '' : `-${soggetto}`;
-      const key = `contratti/${caso.riferimento}/${tipo}${suffisso}-${Date.now()}.${estensione}`;
-      await r2Upload(key, buffer, contentType || 'application/octet-stream');
-
-      const col = await store.cases(getDb);
-
-      // Ricaricare lo stesso documento sostituisce il precedente. Senza questo
-      // una foto venuta male resterebbe in archivio accanto a quella buona, e
-      // mesi dopo non si saprebbe quale delle due vale.
-      if (tipo !== 'altro') {
-        await col.updateOne(
-          { _id: caso._id },
-          {
-            $pull: {
-              allegati: soggetto === SOGGETTO_MANDANTE
-                ? { tipo, soggetto: { $in: [null, SOGGETTO_MANDANTE] } }
-                : { tipo, soggetto },
-            },
-          }
-        );
-      }
-
-      await col.updateOne(
-        { _id: caso._id },
-        {
-          $push: {
-            allegati: {
-              tipo,
-              soggetto,
-              // A chi apparteneva al momento del caricamento: serve a
-              // `combaciaSoggetto()` se poi l'elenco cambia ordine.
-              soggettoCf: personaDelSoggetto(soggetto, caso).cf || null,
-              soggettoNome: etichettaSoggetto(soggetto, caso),
-              nomeFile: nomeFile || key.split('/').pop(),
-              r2Key: key,
-              bytes: buffer.length,
-              uploadedAt: new Date().toISOString(),
-            },
-            audit: store.eventoAudit(
-              `Allegato caricato: ${tipo} [${etichettaSoggetto(soggetto, caso)}] (${Math.round(buffer.length / 1024)} KB)`,
-              req
-            ),
-          },
-          $set: { updatedAt: new Date().toISOString() },
-        }
-      );
-
-      res.json({ ok: true, tipo, soggetto, bytes: buffer.length });
-    } catch (e) {
-      console.error('[sign/allegato]', e);
-      res.status(500).json({ ok: false, error: e.message });
-    }
-  });
-
-  // GET /api/sign/:token/anteprima — PDF con filigrana BOZZA
-  router.get('/:token/anteprima', caricaCaso, async (req, res) => {
-    try {
-      const caso = req.caso;
-      const template = getTemplate(caso.templateVersione || VERSIONE_ATTIVA);
-      const snapshot = risolviTemplate(template, caso);
-      const { buffer } = await generaPdf(snapshot, caso, { bozza: caso.stato !== 'firmata' });
-
-      await store.pushAudit(getDb, { _id: caso._id }, store.eventoAudit('Anteprima contratto generata', req));
-
-      res.setHeader('Content-Type', 'application/pdf');
-      res.setHeader('Content-Disposition', 'inline; filename="contratto-anteprima.pdf"');
-      res.send(buffer);
-    } catch (e) {
-      console.error('[sign/anteprima]', e);
-      res.status(500).json({ ok: false, error: e.message });
-    }
-  });
-
-  // POST /api/sign/:token/firma — atto finale, irreversibile
-  router.post('/:token/firma', caricaCaso, async (req, res) => {
-    try {
-      const caso = req.caso;
-
-      // Idempotenza: un doppio tap sul telefono non deve produrre due PDF
-      // con hash diversi. Chi arriva secondo riceve l'esito del primo.
-      if (caso.stato === 'firmata') {
-        return res.status(409).json({
-          ok: false, error: 'gia_firmata',
-          firmataIl: caso.pdfFinale?.generatoIl, sha256: caso.pdfFinale?.sha256,
-        });
-      }
-      if (!store.puoTransire(caso.stato, 'firmata')) {
-        return res.status(409).json({ ok: false, error: `non_firmabile_da_stato_${caso.stato}` });
-      }
-
-      const { firmaContratto, firmaClausole, clausole1341, luogoFirma } = req.body || {};
-
-      for (const [nome, f] of [['contratto', firmaContratto], ['clausole', firmaClausole]]) {
-        if (!f || typeof f !== 'string' || !f.startsWith('data:image/png;base64,')) {
-          return res.status(400).json({ ok: false, error: `firma_${nome}_mancante` });
-        }
-        if (f.length > 800000) return res.status(413).json({ ok: false, error: `firma_${nome}_troppo_grande` });
-      }
-
-      // Tutte le clausole vessatorie devono essere spuntate una per una.
-      const richieste = elencoClausole(caso);
-      const spunte = { ...(caso.clausole1341 || {}), ...(clausole1341 || {}) };
-      const mancanti = richieste.filter((c) => spunte[c.key] !== true).map((c) => c.key);
-      if (mancanti.length) {
-        return res.status(400).json({ ok: false, error: 'clausole_non_approvate', mancanti });
-      }
-
-      // Minimo indispensabile perché il contratto identifichi le parti.
-      // È volutamente più corto della lista fiscale: un contratto non può
-      // essere invalidato da un campo che serve alla CU, non al consenso.
-      const azienda = caso.mandante?.tipoSoggetto === 'azienda';
-      const obbligatori = azienda
-        ? ['ragioneSociale', 'legaleRapp', 'via', 'comune', 'iban']
-        : ['nome', 'cognome', 'via', 'comune', 'cf', 'iban'];
-      const mancantiAnagrafica = obbligatori.filter((k) => !caso.mandante?.[k]);
-      if (mancantiAnagrafica.length) {
-        return res.status(400).json({ ok: false, error: 'dati_mancanti', campi: mancantiAnagrafica });
-      }
-
-      // Documenti d'identità e visura sono condizione di firma (art. 5.1).
-      // I documenti si contano per titolare, non per tipo: con tre
-      // comproprietari servono sei facciate, non due.
-      const mancantiAllegati = allegatiMancanti(caso);
-      if (mancantiAllegati.length) {
-        return res.status(400).json({
-          ok: false,
-          error: 'allegati_mancanti',
-          mancanti: mancantiAllegati,
-          tipi: [...new Set(mancantiAllegati.map((m) => m.tipo))],
-        });
-      }
-
-      // Comproprietà: ogni titolare deve essere identificato e le quote devono
-      // chiudere a 100, altrimenti l'art. 9 ripartirebbe su una base sbagliata.
-      const comprop = caso.comproprietari || [];
-      if (comprop.length) {
-        const incompleti = comprop.filter((c) => !c.nome || !c.cognome || !c.cf || !c.quota);
-        if (incompleti.length) {
-          return res.status(400).json({ ok: false, error: 'comproprietari_incompleti' });
-        }
-        const suddiviso = caso.pagamento?.modalita === 'suddiviso';
-        if (suddiviso && comprop.some((c) => !c.iban)) {
-          return res.status(400).json({ ok: false, error: 'iban_comproprietari_mancanti' });
-        }
-        const somma = [caso.mandante, ...comprop]
-          .reduce((t, p) => t + (parseFloat(String(p.quota || 0).replace(',', '.')) || 0), 0);
-        if (Math.abs(somma - 100) > 0.5) {
-          return res.status(400).json({ ok: false, error: 'quote_non_valide', somma });
-        }
-      }
-
-      const ora = new Date().toISOString();
-      const casoFirmato = {
-        ...caso,
-        clausole1341: spunte,
-        // Il luogo è standardizzato sulla sede di Houzly: il contratto si
-        // conclude lì, coerentemente col foro competente dell'art. 19.3.
-        luogoFirma: luogoFirma || caso.luogoFirma || LUOGO_FIRMA_STANDARD,
-        dataFirma: new Date().toLocaleDateString('it-IT'),
-        firme: {
-          contratto: { dataUrl: firmaContratto, ts: ora },
-          clausole: { dataUrl: firmaClausole, ts: ora },
-        },
-        tokenHash: '(non riportato)',
-        audit: [
-          ...(caso.audit || []),
-          store.eventoAudit('Clausole 1341-1342 approvate singolarmente', req),
-          store.eventoAudit('Firma apposta e contratto perfezionato', req),
-        ],
-      };
-
-      const template = getTemplate(caso.templateVersione || VERSIONE_ATTIVA);
-      const snapshot = risolviTemplate(template, casoFirmato);
-      const { buffer, sha256, bytes } = await generaPdf(snapshot, casoFirmato, { bozza: false });
-
-      const key = `contratti/${caso.riferimento}/contratto-firmato.pdf`;
-      await r2Upload(key, buffer, 'application/pdf');
-
-      // Il passaggio a "firmata" è condizionato allo stato precedente: se due
-      // richieste arrivano insieme, solo la prima trova il documento non firmato.
-      const col = await store.cases(getDb);
-      const esito = await col.updateOne(
-        { _id: caso._id, stato: { $ne: 'firmata' } },
-        {
-          // $unset e non null: con null l'indice unique+sparse considererebbe
-          // uguali fra loro tutte le pratiche chiuse e rifiuterebbe la seconda.
-          $unset: { tokenHash: '' },       // il link non è più riutilizzabile
-          $set: {
-            stato: 'firmata',
-            clausole1341: spunte,
-            luogoFirma: casoFirmato.luogoFirma,
-            dataFirma: casoFirmato.dataFirma,
-            firme: casoFirmato.firme,
-            templateSnapshot: snapshot,    // il testo esatto che è stato firmato
-            pdfFinale: { r2Key: key, sha256, bytes, generatoIl: ora },
-            updatedAt: ora,
-          },
-          $push: {
-            audit: {
-              $each: [
-                store.eventoAudit('Clausole 1341-1342 approvate singolarmente', req),
-                store.eventoAudit(`Firma apposta — SHA-256 ${sha256.slice(0, 16)}…`, req),
-              ],
-            },
-          },
-        }
-      );
-
-      if (esito.matchedCount === 0) {
-        return res.status(409).json({ ok: false, error: 'gia_firmata' });
-      }
-
-      /* — write-back nelle anagrafiche —
-       * Solo adesso: il contratto è firmato, quindi il dato è ufficiale.
-       * Non è dentro il blocco try principale perché un errore qui non deve
-       * annullare una firma già perfezionata e già archiviata su R2: si
-       * registra nell'audit e si segnala al backoffice, non si butta via
-       * il contratto. */
-      let writeBack = null;
-      try {
-        writeBack = await applicaWriteBack(getDb, casoFirmato);
-        const mancanti = campiFiscaliMancanti(casoFirmato);
-        await col.updateOne(
-          { _id: caso._id },
-          {
-            $set: {
-              ownerId: writeBack.ownerId,
-              propertyId: writeBack.propertyId,
-              writeBack: { ...writeBack, eseguitoIl: ora, campiFiscaliMancanti: mancanti },
-            },
-            $push: {
-              audit: store.eventoAudit(
-                `Anagrafiche aggiornate: proprietario ${writeBack.ownerCreato ? 'creato' : 'aggiornato'}` +
-                `, immobile ${writeBack.propCreata ? 'creato' : 'aggiornato'}` +
-                (writeBack.coprops ? `, ${writeBack.coprops} comproprietari` : '') +
-                (mancanti.length ? ` — restano da completare: ${mancanti.join(', ')}` : ''),
-                req
-              ),
-            },
-          }
-        );
-        if (casoFirmato.rinnovo) {
-          await segnaPraticaRinnovata(getDb, casoFirmato);
-          await store.pushAudit(getDb, { _id: caso._id }, store.eventoAudit(
-            `Rinnovo: contratto precedente ${writeBack.rinnovo && writeBack.rinnovo.modo === 'immobile'
-              ? 'aggiornato (immobile tolto dal contratto vecchio)' : 'archiviato come rinnovato'}`, req));
-        }
-        console.log(`[sign/firma] write-back ${caso.riferimento} → owner ${writeBack.ownerId}, prop ${writeBack.propertyId}`);
-      } catch (err) {
-        console.error('[sign/firma] write-back FALLITO:', err.message);
-        await store.pushAudit(getDb, { _id: caso._id },
-          store.eventoAudit(`Aggiornamento anagrafiche FALLITO: ${err.message}`, req));
-        await col.updateOne({ _id: caso._id },
-          { $set: { writeBack: { errore: err.message, tentatoIl: ora } } });
-      }
-
-      // `casoFirmato` e non `caso`: porta i dati come sono stati firmati, e
-      // con pdfFinale l'email interna può riportare l'impronta del PDF.
-      inviaCopie({
-        resend,
-        caso: { ...casoFirmato, pdfFinale: { r2Key: key, sha256, bytes, generatoIl: ora } },
-        buffer,
-        r2GetSignedUrl,
-      }).catch((err) => console.error('[sign/firma] invio copie fallito:', err.message));
-
-      console.log(`[sign/firma] ${caso.riferimento} firmato — ${bytes} byte, sha256 ${sha256.slice(0, 16)}…`);
-      res.json({
-        ok: true, riferimento: caso.riferimento, sha256, firmatoIl: ora,
-        anagraficheAggiornate: !!(writeBack && writeBack.ownerId),
-      });
-    } catch (e) {
-      console.error('[sign/firma]', e);
-      res.status(500).json({ ok: false, error: e.message });
-    }
-  });
-
-  return router;
+  return out;
 }
 
-/* ══════════════════════════════════════════════════════════════════ *
- * Email
- * ══════════════════════════════════════════════════════════════════ */
+/* ------------------------------------------------------------------ *
+ * Scrittura
+ * ------------------------------------------------------------------ */
 
-const FROM = process.env.RESEND_FROM_CONTRATTI || 'Houzly <contratti@houzly.it>';
-
-async function inviaInvito({ resend, email, link, caso, baseUrl }) {
-  const struttura = caso.nomeStruttura ? ` per ${caso.nomeStruttura}` : '';
-  const rinnovo = !!caso.rinnovo;
-  const apertura = rinnovo
-    ? `<p>di seguito il link per firmare il <strong>rinnovo</strong> del contratto di mandato${struttura} con Houzly.</p>
-      <p>I suoi dati e quelli dell'immobile sono già compilati: le basterà controllarli,
-         correggere ciò che fosse cambiato, caricare il documento d'identità e firmare.
-         Può interrompere e riprendere in qualsiasi momento: i dati inseriti restano salvati.</p>`
-    : `<p>di seguito il link per completare e firmare il contratto di mandato${struttura} con Houzly.</p>
-      <p>Le verranno chiesti i dati anagrafici, i riferimenti catastali dell'immobile e alcuni
-         documenti. Può interrompere e riprendere in qualsiasi momento: i dati inseriti restano salvati.</p>`;
-  const html = `
-    <div style="font-family:Helvetica,Arial,sans-serif;color:#1a1a1a;max-width:560px">
-      <p>Buongiorno,</p>
-      ${apertura}
-      <p style="margin:28px 0">
-        <a href="${link}" style="background:#170046;color:#fff;padding:14px 28px;
-           border-radius:6px;text-decoration:none;font-weight:bold;display:inline-block">
-          ${rinnovo ? 'Controlla e firma il rinnovo' : 'Compila e firma il contratto'}
-        </a>
-      </p>
-      <p style="font-size:13px;color:#666">
-        Il link è personale e scade fra ${GIORNI_VALIDITA} giorni. Riferimento pratica: ${caso.riferimento}.
-      </p>
-      <p style="font-size:13px;color:#666">
-        Prima di cominciare può dare un'occhiata alla
-        <a href="${baseUrl}/guida-firma.html" style="color:#170046">guida in tre minuti</a>:
-        spiega cosa serve avere sottomano e risponde alle domande più frequenti.
-      </p>
-      <p style="font-size:13px;color:#666">
-        Per qualsiasi dubbio può rispondere a questa email.
-      </p>
-      <p>Houzly Snc<br>www.houzly.it</p>
-    </div>`;
-
-  try {
-    const r = await resend.emails.send({
-      from: FROM,
-      to: email,
-      subject: rinnovo
-        ? `Rinnovo contratto di mandato Houzly${struttura} — da firmare`
-        : `Contratto di mandato Houzly${struttura} — da firmare`,
-      html,
-    });
-    return { success: true, id: r.data?.id };
-  } catch (e) {
-    return { success: false, error: e.message };
-  }
+/**
+ * Aggiorna un elemento di un array di primo livello per id, campo per campo.
+ * arrayFilters tocca solo le chiavi indicate: tutto il resto del documento,
+ * comprese le modifiche fatte altrove nel frattempo, resta dov'è.
+ */
+async function aggiornaElemento(col, array, id, campi) {
+  const chiavi = Object.keys(campi);
+  if (!chiavi.length) return 0;
+  const set = {};
+  for (const k of chiavi) set[`${array}.$[elem].${k}`] = campi[k];
+  const r = await col.updateOne(
+    { _id: DOC_STATO },
+    { $set: set },
+    { arrayFilters: [{ 'elem.id': id }] }
+  );
+  return r.modifiedCount;
 }
 
-/* Nomi leggibili dei documenti, per i file in allegato e per l'elenco
-   nell'email: "documento_fronte" su un allegato non dice di chi è. */
-const NOME_TIPO = {
-  documento_fronte: 'documento identità fronte',
-  documento_retro: 'documento identità retro',
-  documento: 'documento identità',
-  visura: 'visura catastale',
-  planimetria: 'planimetria',
-  conformita: 'conformità impianti',
-  altro: 'altro documento',
+async function aggiungiElemento(col, array, elemento) {
+  await col.updateOne({ _id: DOC_STATO }, { $push: { [array]: elemento } });
+  return elemento.id;
+}
+
+/* Forma completa di un comproprietario in anagrafica: sono le chiavi che il
+ * gestionale mostra nella scheda del proprietario. Si scrivono tutte, anche
+ * vuote, perché la scheda le vuole presenti per poterle compilare a mano. */
+const COPROP_VUOTO = {
+  nome: '', cognome: '', cf: '', sesso: '', data_nascita: '',
+  comune_nascita: '', prov_nascita: '', via: '', cap: '', comune: '',
+  provincia: '', codice_comune: '', email: '', iban: '', perc: 0,
 };
 
-/* Resend accetta fino a 40 MB per messaggio, contando la codifica. Si sta
-   larghi: oltre questo tetto i documenti restanti vanno come link invece di
-   essere allegati, così l'email parte comunque. */
-const TETTO_ALLEGATI_BYTE = 18 * 1024 * 1024;
+/**
+ * Comproprietari nella scheda del proprietario.
+ *
+ * Non basta scriverli sulla riga di contratto. `getPropertyCoprops()` legge
+ * da lì, ma la sezione Proprietari, la ripartizione della CU e l'elenco per
+ * DAC7 leggono `proprietari[].coprops`: senza questa scrittura la scheda del
+ * proprietario resterebbe senza comproprietari e andrebbero ricompilati a
+ * mano, uno per uno, con tutti i dati fiscali.
+ *
+ * Si fondono con quelli che ci sono già: lo stesso comproprietario si
+ * riconosce dal codice fiscale, e in mancanza da nome e cognome. Di chi è
+ * già censito si aggiornano solo i campi che arrivano pieni — un comune di
+ * nascita inserito a mano in anagrafica non viene cancellato da una pratica
+ * in cui quel campo era vuoto.
+ */
+async function scriviCopropsProprietario(col, ownerId, coprops) {
+  if (!coprops.length) return 0;
 
-const ORDINE_TIPO = ['documento_fronte', 'documento_retro', 'documento', 'visura',
-  'planimetria', 'conformita', 'altro'];
+  const stato = await col.findOne({ _id: DOC_STATO }, { projection: { proprietari: 1 } });
+  const owner = (stato?.proprietari || []).find((o) => o.id === ownerId);
+  if (!owner) return 0;
 
-function nomeFileAllegato(caso, a) {
-  const chi = a.soggettoNome
-    ? '-' + String(a.soggettoNome).replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '')
-    : '';
-  const est = (a.nomeFile || '').split('.').pop();
-  const estensione = est && est.length <= 5 ? est.toLowerCase() : 'jpg';
-  return `${caso.riferimento}-${a.tipo}${chi}.${estensione}`;
+  const elenco = (owner.coprops || []).map((c) => ({ ...c }));
+  const cf = (c) => String(c.cf || '').toUpperCase().trim();
+  const nomeDi = (c) => `${c.nome || ''} ${c.cognome || ''}`.replace(/\s+/g, ' ').trim().toUpperCase();
+
+  // Si tiene traccia di QUALI sono stati aggiunti, non di quanti: serve
+  // all'eliminazione della pratica, che deve togliere i comproprietari che
+  // ha portato lei e lasciare quelli che c'erano già.
+  const aggiunti = [];
+  for (const nuovo of coprops) {
+    const gia = elenco.find((c) =>
+      (cf(nuovo) && cf(c) === cf(nuovo)) ||
+      (!cf(nuovo) && nomeDi(nuovo) && nomeDi(c) === nomeDi(nuovo)));
+
+    if (gia) {
+      Object.assign(gia, nuovo); // `nuovo` contiene solo campi pieni
+    } else {
+      elenco.push({ ...COPROP_VUOTO, ...nuovo });
+      aggiunti.push({ cf: cf(nuovo), nome: nomeDi(nuovo) });
+    }
+  }
+
+  await aggiornaElemento(col, 'proprietari', ownerId, { coprops: elenco });
+  return aggiunti;
 }
 
 /**
- * Prepara i documenti raccolti perchè arrivino a info@houzly.it insieme al
- * contratto: sono la prova dell'identità di chi ha firmato e di chi è
- * stato rappresentato, e la verifica della titolarità.
- *
- * Si allegano per riferimento (Resend scarica l'URL firmato al momento
- * dell'invio) invece di passare dalla nostra memoria: con quattro titolari
- * sono nove file, e tenerli tutti in RAM per poi codificarli in base64
- * costerebbe tre volte il loro peso.
+ * Esegue il write-back per una pratica firmata.
+ * Restituisce un resoconto, che finisce nell'audit: serve a sapere mesi dopo
+ * quali anagrafiche sono state toccate da quale contratto.
  */
-async function allegatiDocumenti({ caso, r2GetSignedUrl }) {
-  const allegati = (caso.allegati || []).filter((a) => a.r2Key);
-  if (!allegati.length || typeof r2GetSignedUrl !== 'function') {
-    return { attachments: [], elenco: [], nonAllegati: [] };
-  }
+async function applicaWriteBack(getDb, caso) {
+  const col = await statoCol(getDb);
+  const stato = await col.findOne(
+    { _id: DOC_STATO },
+    { projection: { proprietari: 1, proprieta: 1 } }
+  );
+  if (!stato) throw new Error('documento di stato non trovato');
 
-  const ordinati = allegati.slice().sort((a, b) => {
-    const s = String(a.soggetto || 'mandante').localeCompare(String(b.soggetto || 'mandante'));
-    return s || ORDINE_TIPO.indexOf(a.tipo) - ORDINE_TIPO.indexOf(b.tipo);
-  });
+  const proprietari = stato.proprietari || [];
+  const proprieta = stato.proprieta || [];
+  const esito = { ownerId: null, propertyId: null, ownerCreato: false, propCreata: false, coprops: 0 };
 
-  const attachments = [];
-  const elenco = [];
-  const nonAllegati = [];
-  let peso = 0;
+  /* — proprietario — */
+  const campiOwner = campiProprietario(caso.mandante, caso.condizioni);
+  let ownerId = caso.ownerId || null;
+  if (ownerId && !proprietari.some((o) => o.id === ownerId)) ownerId = null; // cancellato nel frattempo
 
-  for (const a of ordinati) {
-    const chi = a.soggettoNome ? ` — ${a.soggettoNome}` : '';
-    const voce = `${NOME_TIPO[a.tipo] || a.tipo}${chi}`;
-    const kb = Math.round((a.bytes || 0) / 1024);
-
-    if (peso + (a.bytes || 0) > TETTO_ALLEGATI_BYTE && attachments.length) {
-      // Oltre il tetto: link valido una settimana invece dell'allegato.
-      try {
-        nonAllegati.push({ voce, url: await r2GetSignedUrl(a.r2Key, 604800) });
-      } catch (e) {
-        nonAllegati.push({ voce, url: null });
-      }
-      continue;
-    }
-
-    try {
-      const path = await r2GetSignedUrl(a.r2Key, 3600);
-      attachments.push({ filename: nomeFileAllegato(caso, a), path });
-      peso += a.bytes || 0;
-      elenco.push(`${voce} (${kb} KB)`);
-    } catch (e) {
-      console.error('[sign/firma] allegato non recuperabile:', a.r2Key, e.message);
-      nonAllegati.push({ voce, url: null });
+  // Nessun id dal backoffice: prima di creare si guarda se quella persona è
+  // già in anagrafica, riconoscendola dal codice fiscale o dalla partita IVA.
+  // Senza questo controllo un proprietario già censito, ma non selezionato
+  // nella tendina, finirebbe duplicato — e un duplicato spezza in due la sua
+  // CU e la sua DAC7.
+  if (!ownerId) {
+    const chiave = (campiOwner.cf || campiOwner.cf_az || campiOwner.piva || '').toUpperCase();
+    if (chiave) {
+      const gia = proprietari.find((o) =>
+        [o.cf, o.cf_az, o.piva].some((x) => x && String(x).toUpperCase() === chiave));
+      if (gia) ownerId = gia.id;
     }
   }
 
-  return { attachments, elenco, nonAllegati };
+  if (ownerId) {
+    await aggiornaElemento(col, 'proprietari', ownerId, campiOwner);
+  } else {
+    ownerId = nuovoId();
+    await aggiungiElemento(col, 'proprietari', {
+      id: ownerId,
+      coprops: [],
+      fisc_iva22: false,
+      fisc_cedolare: true,
+      houzly_perc: 20,
+      // Firma di provenienza: dice che questa scheda l'ha creata una pratica,
+      // e quale. Senza, una volta eliminata la pratica non ci sarebbe modo di
+      // distinguere un residuo da un proprietario inserito a mano.
+      creato_da_contratto: caso.riferimento || null,
+      ...campiOwner,
+    });
+    esito.ownerCreato = true;
+  }
+  esito.ownerId = ownerId;
+
+  /* — immobile — */
+  const campiImm = campiProprieta(caso.immobile, ownerId, caso);
+  let propertyId = caso.propertyId || null;
+  if (propertyId && !proprieta.some((p) => p.id === propertyId)) propertyId = null;
+
+  // Stessa logica per l'immobile: il CIN è un identificativo nazionale unico,
+  // quindi se c'è già una proprietà con quel CIN è la stessa casa.
+  if (!propertyId && campiImm.cin) {
+    const gia = proprieta.find((p) => p.cin &&
+      String(p.cin).toUpperCase() === String(campiImm.cin).toUpperCase());
+    if (gia) propertyId = gia.id;
+  }
+
+  if (propertyId) {
+    await aggiornaElemento(col, 'proprieta', propertyId, campiImm);
+  } else {
+    propertyId = nuovoId();
+    await aggiungiElemento(col, 'proprieta', {
+      id: propertyId,
+      coprops: [],
+      pulizie_owner: false,
+      creato_da_contratto: caso.riferimento || null,
+      ...campiImm,
+    });
+    esito.propCreata = true;
+  }
+  esito.propertyId = propertyId;
+
+  /* — comproprietari e riga di contratto —
+   *
+   * I comproprietari NON stanno sulla proprietà: `getPropertyCoprops()` li
+   * cerca sul contratto che contiene quell'immobile, con ripiego sul
+   * proprietario. Scriverli altrove li rende invisibili all'elenco
+   * proprietari, ai report e soprattutto a CU e DAC7, che ripartiscono le
+   * quote proprio da lì.
+   *
+   * Per questo il write-back crea anche la riga in `DB.contratti`: non è un
+   * duplicato della pratica, è il record che il gestionale legge per sapere
+   * condizioni economiche e cointestazioni di quell'immobile.
+   *
+   * E li scrive una seconda volta nella scheda del proprietario, perché la
+   * sezione Proprietari e la ripartizione per CU e DAC7 leggono da lì. Sono
+   * due usi diversi degli stessi dati, non una duplicazione per sbaglio: il
+   * contratto dice chi è cointestato di quell'immobile, l'anagrafica tiene i
+   * dati fiscali delle persone. */
+  const coprops = (caso.comproprietari || [])
+    .map(campiCoproprietario)
+    .filter((c) => c.nome || c.cognome);
+  esito.coprops = coprops.length;
+
+  esito.contrattoId = await scriviRigaContratto(col, caso, ownerId, propertyId, coprops);
+  esito.copropsAggiunti = await scriviCopropsProprietario(col, ownerId, coprops);
+  esito.copropsNuovi = esito.copropsAggiunti.length;
+
+  if (caso.rinnovo) {
+    esito.rinnovo = await chiudiContrattoRinnovato(col, caso, propertyId, esito.contrattoId);
+  }
+
+  return esito;
 }
 
-async function inviaCopie({ resend, caso, buffer, r2GetSignedUrl }) {
-  const contratto = {
-    filename: `contratto-${caso.riferimento}.pdf`,
-    content: buffer.toString('base64'),
+/* ------------------------------------------------------------------ *
+ * Rinnovi
+ * ------------------------------------------------------------------ */
+
+/**
+ * Alla firma di un rinnovo, il contratto precedente esce di scena.
+ *
+ * Due casi, perché un contratto vecchio può coprire più immobili:
+ * - copriva solo l'immobile rinnovato → la riga passa a stato "rinnovato" e
+ *   resta in archivio, consultabile, con il riferimento di chi l'ha
+ *   sostituita;
+ * - copriva anche altri immobili → si toglie solo l'immobile rinnovato dalla
+ *   riga vecchia, che per gli altri resta in vigore.
+ *
+ * Le informazioni per tornare indietro restano sulla riga vecchia
+ * (`stato_prima_rinnovo`, `prop_rinnovate`): se la pratica di rinnovo viene
+ * eliminata, `ripristinaContrattoRinnovato()` rimette tutto com'era.
+ * Si può ripetere senza danni: un secondo giro trova il lavoro già fatto.
+ */
+async function chiudiContrattoRinnovato(col, caso, propertyId, nuovoContrattoId) {
+  const idVecchio = caso.rinnovo && caso.rinnovo.contrattoId;
+  if (!idVecchio || idVecchio === nuovoContrattoId) return { modo: 'nessuno' };
+
+  const stato = await col.findOne({ _id: DOC_STATO }, { projection: { contratti: 1 } });
+  const vecchio = (stato?.contratti || []).find((k) => k.id === idVecchio);
+  if (!vecchio) return { modo: 'non_trovato', contrattoId: idVecchio };
+
+  const rif = testo(caso.riferimento);
+  if (vecchio.rinnovato_da === rif) return { modo: 'stato', contrattoId: idVecchio, giaFatto: true };
+  if ((vecchio.prop_rinnovate || []).some((x) => x.da === rif)) {
+    return { modo: 'immobile', contrattoId: idVecchio, giaFatto: true };
+  }
+
+  const props = vecchio.prop_ids || [];
+  const ora = new Date().toISOString();
+
+  if (propertyId && props.length > 1 && props.includes(propertyId)) {
+    await aggiornaElemento(col, 'contratti', idVecchio, {
+      prop_ids: props.filter((p) => p !== propertyId),
+      prop_rinnovate: [...(vecchio.prop_rinnovate || []), { prop_id: propertyId, da: rif, il: ora }],
+      updated: ora,
+    });
+    return { modo: 'immobile', contrattoId: idVecchio };
+  }
+
+  await aggiornaElemento(col, 'contratti', idVecchio, {
+    stato_prima_rinnovo: vecchio.stato || 'firmato',
+    stato: 'rinnovato',
+    rinnovato_da: rif,
+    rinnovato_il: ora,
+    updated: ora,
+  });
+  return { modo: 'stato', contrattoId: idVecchio };
+}
+
+/** Annulla quello che `chiudiContrattoRinnovato()` ha fatto per questa pratica. */
+async function ripristinaContrattoRinnovato(col, caso) {
+  const rif = testo(caso.riferimento);
+  if (!rif) return false;
+  const stato = await col.findOne({ _id: DOC_STATO }, { projection: { contratti: 1 } });
+  let fatto = false;
+  for (const k of stato?.contratti || []) {
+    if (k.rinnovato_da === rif) {
+      await aggiornaElemento(col, 'contratti', k.id, {
+        stato: k.stato_prima_rinnovo || 'firmato',
+        rinnovato_da: null,
+        rinnovato_il: null,
+        stato_prima_rinnovo: null,
+        updated: new Date().toISOString(),
+      });
+      fatto = true;
+    }
+    const tornano = (k.prop_rinnovate || []).filter((x) => x.da === rif);
+    if (tornano.length) {
+      await aggiornaElemento(col, 'contratti', k.id, {
+        prop_ids: [...new Set([...(k.prop_ids || []), ...tornano.map((x) => x.prop_id)])],
+        prop_rinnovate: (k.prop_rinnovate || []).filter((x) => x.da !== rif),
+        updated: new Date().toISOString(),
+      });
+      fatto = true;
+    }
+  }
+  return fatto;
+}
+
+/** Riga di contratto che un rinnovo sostituirebbe, per l'anteprima di eliminazione. */
+function contrattoRinnovatoDa(stato, rif) {
+  return (stato.contratti || []).find((k) =>
+    k.rinnovato_da === rif || (k.prop_rinnovate || []).some((x) => x.da === rif)) || null;
+}
+
+/* — Dati di partenza di un rinnovo —
+ *
+ * Il rinnovo parte da quello che l'anagrafica già sa: il proprietario non deve
+ * riscrivere nome, codice fiscale, IBAN e dati catastali che ci ha dato un
+ * anno fa. Li ritrova compilati nel modulo, li controlla e corregge solo ciò
+ * che è cambiato. Sono le mappature del write-back percorse al contrario. */
+
+const nonVuoti = (o) => {
+  const out = {};
+  for (const [k, v] of Object.entries(o)) if (!vuoto(v)) out[k] = typeof v === 'string' ? v.trim() : v;
+  return out;
+};
+
+const TIPI_VIA = ['Via', 'Viale', 'Piazza', 'Corso', 'Strada', 'Vicolo', 'Località', 'Borgo', 'Largo', 'Frazione'];
+
+/** "Via Nazionale 42, 52019 Laterina (AR)" → tipo, nome e civico, quando l'anagrafica ha solo la stringa. */
+function spezzaIndirizzo(indirizzo) {
+  const primo = testo(String(indirizzo || '').split(',')[0]);
+  if (!primo) return {};
+  let resto = primo;
+  let tipoVia = '';
+  const t = TIPI_VIA.find((x) => resto.toLowerCase().startsWith(x.toLowerCase() + ' '));
+  if (t) { tipoVia = t; resto = resto.slice(t.length).trim(); }
+  const m = /^(.*?)[\s,]+(\d+[a-zA-Z]?(?:\/\w+)?)$/.exec(resto);
+  const strada = m ? { tipoVia, viaNome: m[1], civico: m[2] } : { tipoVia, viaNome: resto };
+
+  // Seconda parte: "52019 Laterina (AR)" → CAP, comune, provincia.
+  const loc = testo(String(indirizzo || '').split(',').slice(1).join(','));
+  const l = /^(\d{5})?\s*(.*?)\s*(?:\(([A-Za-z]{2})\))?$/.exec(loc);
+  if (l && l[2]) Object.assign(strada, { cap: l[1] || '', comune: l[2], provincia: (l[3] || '').toUpperCase() });
+  return strada;
+}
+
+function mandanteDaAnagrafica(o = {}, tipoSoggetto) {
+  const azienda = (tipoSoggetto || o.tipo) === 'azienda';
+  const comuni = {
+    via: o.via, cap: o.cap, comune: o.comune, provincia: o.provincia,
+    email: o.email, telefono: o.telefono, iban: o.iban,
+  };
+  if (azienda) {
+    return nonVuoti({
+      ...comuni,
+      ragioneSociale: o.ragione_sociale, piva: o.piva, cf: o.cf_az,
+      legaleRapp: o.legale_rapp, sdi: o.sdi,
+    });
+  }
+  return nonVuoti({
+    ...comuni,
+    nome: o.nome, cognome: o.cognome, cf: o.cf, sesso: o.sesso,
+    dataNascita: o.data_nascita, comuneNascita: o.comune_nascita, provNascita: o.prov_nascita,
+  });
+}
+
+function immobileDaAnagrafica(p = {}) {
+  // L'indirizzo in chiaro fa da ripiego per i campi strutturati che mancano:
+  // le schede inserite a mano spesso hanno solo quello.
+  const daStringa = p.indirizzo ? spezzaIndirizzo(p.indirizzo) : {};
+  const strutturato = !!p.via_nome;
+  return nonVuoti({
+    nome: p.nome,
+    tipoVia: p.tipo_via || (strutturato ? '' : daStringa.tipoVia),
+    viaNome: p.via_nome || daStringa.viaNome,
+    civico: p.n_civico || (strutturato ? '' : daStringa.civico),
+    scala: p.scala, interno: p.interno, piano: p.piano,
+    cap: p.cap || daStringa.cap, comune: p.comune || daStringa.comune,
+    provincia: p.provincia || daStringa.provincia,
+    catComune: p.cat_comune, catFoglio: p.cat_foglio, catPart: p.cat_part,
+    catSub: p.cat_sub, catCat: p.cat_cat, cin: p.cin,
+  });
+}
+
+function comproprietarioDaAnagrafica(c = {}) {
+  const q = +c.perc;
+  return nonVuoti({
+    nome: c.nome, cognome: c.cognome, cf: c.cf, sesso: c.sesso,
+    dataNascita: c.data_nascita, comuneNascita: c.comune_nascita, provNascita: c.prov_nascita,
+    via: c.via, cap: c.cap, comune: c.comune, provincia: c.provincia,
+    email: c.email, iban: c.iban,
+    quota: q > 0 ? String(Math.round(q * 10000) / 100) : '',
+  });
+}
+
+/**
+ * Tutto ciò che serve a precompilare la pratica di rinnovo di un contratto.
+ * Restituisce null se il contratto non esiste (cancellato nel frattempo).
+ */
+async function datiRinnovo(getDb, contrattoId, { propertyId, tipoSoggetto } = {}) {
+  const col = await statoCol(getDb);
+  const stato = await col.findOne(
+    { _id: DOC_STATO },
+    { projection: { contratti: 1, proprietari: 1, proprieta: 1 } }
+  );
+  const k = (stato?.contratti || []).find((x) => x.id === contrattoId);
+  if (!k) return null;
+
+  const owner = (stato.proprietari || []).find((o) => o.id === k.owner_id) || null;
+  const props = k.prop_ids || [];
+  const propId = propertyId && props.includes(propertyId) ? propertyId : props[0] || null;
+  const prop = (stato.proprieta || []).find((p) => p.id === propId) || null;
+
+  // Comproprietari: quelli del contratto, che sono specifici dell'immobile;
+  // la scheda del proprietario solo se il contratto non li riporta.
+  const fonteCoprops = (k.coprops && k.coprops.length) ? k.coprops : (owner?.coprops || []);
+  const comproprietari = fonteCoprops.map(comproprietarioDaAnagrafica).filter((c) => c.nome || c.cognome);
+
+  const mandante = mandanteDaAnagrafica(owner || {}, tipoSoggetto);
+  if (comproprietari.length) {
+    const altri = comproprietari.reduce((t, c) => t + (parseFloat(c.quota) || 0), 0);
+    const mia = Math.round((100 - altri) * 100) / 100;
+    if (mia > 0) mandante.quota = String(mia);
+  }
+
+  return {
+    contratto: k,
+    ownerId: owner ? owner.id : null,
+    propertyId: prop ? prop.id : null,
+    nomeStruttura: prop ? prop.nome || null : null,
+    email: owner ? testo(owner.email) : '',
+    mandante,
+    immobile: immobileDaAnagrafica(prop || {}),
+    comproprietari,
+    rinnovo: {
+      contrattoId: k.id,
+      praticaRif: k.pratica_rif || null,
+      data: k.data || null,
+    },
+  };
+}
+
+/** Condizioni del contratto nel formato numerico che usa il gestionale. */
+function rigaContratto(caso, ownerId, propertyId, coprops) {
+  const c = caso.condizioni || {};
+  const num = (v, d) => {
+    const n = parseFloat(String(v == null ? '' : v).replace(',', '.'));
+    return Number.isNaN(n) ? d : n;
+  };
+  // `data` in ISO: è il formato che ctrFmtDataEstesa() si aspetta.
+  const iso = (caso.pdfFinale?.generatoIl || new Date().toISOString()).slice(0, 10);
+
+  return {
+    owner_id: ownerId,
+    prop_ids: propertyId ? [propertyId] : [],
+    perc: num(c.compensoPerc, 30),
+    iva: c.regimeIvaCodice === 'esclusa' ? 'esclusa' : 'inclusa',
+    ritenuta: c.ritenuta !== undefined ? !!c.ritenuta : true,
+    durata: num(c.durataAnni, 1),
+    preavviso: num(String(c.preavvisoRecesso || '').match(/\d+/)?.[0], 6),
+    soglia: num(String(c.sogliaSpesa || '').replace(/[^\d,.]/g, '').replace(',', '.'), 50),
+    luogo: testo(caso.luogoFirma),
+    data: iso,
+    extra: testo(c.pattuizioni),
+    coprops,
+    versione: testo(caso.templateVersione) || '1.9',
+    stato: 'firmato',
+    testo_override: null,
+    // Aggancio alla pratica firmata: da qui si risale al PDF e all'audit.
+    pratica_rif: testo(caso.riferimento),
+    // Servizi e scadenza: servono al pulsante Rinnova per ripartire dalle
+    // condizioni in vigore, anche quando la pratica d'origine non c'è più.
+    verde: !!c.verde,
+    piscina: !!c.piscina,
+    scadenza_fissa: testo(c.scadenzaFissa) || null,
+    articoli_aggiuntivi: Array.isArray(c.articoliAggiuntivi) ? c.articoliAggiuntivi : [],
+    // Contratto che questo rinnova, se è un rinnovo.
+    rinnova: caso.rinnovo ? (caso.rinnovo.contrattoId || null) : null,
+  };
+}
+
+/**
+ * Scrive o aggiorna la riga di contratto. Se la pratica è già passata di qui
+ * (rigenerazione, firma ritentata) si aggiorna quella, non se ne crea un'altra.
+ */
+async function scriviRigaContratto(col, caso, ownerId, propertyId, coprops) {
+  const campi = rigaContratto(caso, ownerId, propertyId, coprops);
+  const stato = await col.findOne(
+    { _id: DOC_STATO },
+    { projection: { contratti: 1 } }
+  );
+  const esistente = (stato?.contratti || []).find(
+    (k) => k.pratica_rif && k.pratica_rif === campi.pratica_rif
+  );
+
+  if (esistente) {
+    await aggiornaElemento(col, 'contratti', esistente.id, {
+      ...campi,
+      updated: new Date().toISOString(),
+    });
+    return esistente.id;
+  }
+
+  const id = nuovoId();
+  const ora = new Date().toISOString();
+  await col.updateOne(
+    { _id: DOC_STATO },
+    { $push: { contratti: { id, ...campi, created: ora, updated: ora } } }
+  );
+  return id;
+}
+
+/* ------------------------------------------------------------------ *
+ * Eliminazione di una pratica e di ciò che ha scritto
+ * ------------------------------------------------------------------ */
+
+/**
+ * Quante volte un id compare nel resto del documento di stato.
+ *
+ * Serve a non cancellare un proprietario o un immobile che nel frattempo
+ * qualcosa usa: una prenotazione, un anticipo, una ricevuta, un altro
+ * contratto. Si cerca l'id ovunque invece di controllare un elenco fisso di
+ * campi, perché il gestionale ha una trentina di raccolte e una dimenticata
+ * si pagherebbe con un riferimento rotto che salta fuori mesi dopo.
+ *
+ * `escludi` sono le raccolte in cui l'id può comparire legittimamente perché
+ * stanno per essere rimosse anche loro, e `idProprio` è l'elemento stesso,
+ * che ovviamente contiene il proprio id.
+ */
+function usatoAltrove(stato, id, { escludi = [], saltaElementoConId = true } = {}) {
+  if (!id) return [];
+  const dove = [];
+
+  const cerca = (valore, percorso) => {
+    if (dove.length > 6) return; // bastano i primi per capire
+    if (valore === id) { dove.push(percorso); return; }
+    if (Array.isArray(valore)) {
+      valore.forEach((v, i) => cerca(v, `${percorso}[${i}]`));
+      return;
+    }
+    if (valore && typeof valore === 'object') {
+      if (saltaElementoConId && valore.id === id) return; // è l'elemento stesso
+      for (const k of Object.keys(valore)) cerca(valore[k], percorso ? `${percorso}.${k}` : k);
+    }
   };
 
-  /* — copia al proprietario: solo il contratto — */
-  const html = `
-    <div style="font-family:Helvetica,Arial,sans-serif;color:#1a1a1a;max-width:560px">
-      <p>Buongiorno,</p>
-      <p>in allegato trova copia del contratto di mandato firmato, riferimento
-         <strong>${caso.riferimento}</strong>.</p>
-      <p>Le consigliamo di conservarlo. Una copia è archiviata anche nei nostri sistemi.</p>
-      <p>Grazie per aver scelto Houzly.</p>
-      <p>Houzly Snc<br>www.houzly.it</p>
-    </div>`;
+  for (const chiave of Object.keys(stato)) {
+    if (chiave === '_id' || escludi.includes(chiave)) continue;
+    cerca(stato[chiave], chiave);
+  }
+  return dove;
+}
 
-  await resend.emails.send({
-    from: FROM, to: caso.email,
-    subject: `Contratto di mandato Houzly ${caso.riferimento} — copia firmata`,
-    html, attachments: [contratto],
-  });
+/**
+ * Cosa verrebbe rimosso eliminando una pratica, senza rimuovere niente.
+ *
+ * La regola: si tocca solo ciò che la pratica ha creato. Il write-back ha
+ * registrato se proprietario e immobile li ha creati lui o li ha trovati
+ * già in anagrafica; un proprietario che esisteva prima resta dov'è, al
+ * massimo perde i comproprietari che questa pratica gli ha aggiunto.
+ */
+async function anteprimaEliminazione(getDb, caso) {
+  const col = await statoCol(getDb);
+  const stato = (await col.findOne({ _id: DOC_STATO })) || {};
+  const wb = caso.writeBack || {};
 
-  /* — copia interna: contratto più tutti i documenti raccolti — */
-  const { attachments, elenco, nonAllegati } =
-    await allegatiDocumenti({ caso, r2GetSignedUrl });
+  const contratti = stato.contratti || [];
+  const riga = contratti.find((k) => k.pratica_rif && k.pratica_rif === caso.riferimento) || null;
 
+  const esito = {
+    riferimento: caso.riferimento,
+    stato: caso.stato,
+    fileR2: (caso.allegati || []).filter((a) => a.r2Key).length + (caso.pdfFinale?.r2Key ? 1 : 0),
+    rigaContratto: riga ? { id: riga.id, data: riga.data } : null,
+    immobile: null,
+    proprietario: null,
+    coprops: (wb.copropsAggiunti || []).map((c) => c.nome || c.cf),
+    // Contratto che questo rinnovo aveva sostituito: torna in vigore.
+    ripristino: (() => {
+      const k = contrattoRinnovatoDa(stato, caso.riferimento);
+      return k ? { id: k.id, praticaRif: k.pratica_rif || null, data: k.data || null } : null;
+    })(),
+  };
+
+  // Escludendo `contratti`: la riga di questa pratica sparisce comunque.
+  const senzaContratti = { escludi: ['contratti'] };
+
+  /* Due prove indipendenti che una scheda l'ha creata questa pratica: il
+   * resoconto del write-back e la firma sulla scheda stessa. Basta una.
+   * Il resoconto può essersi perso in un riallineamento fatto con una
+   * versione che lo riscriveva da capo; la firma, una volta apposta, resta. */
+  const creataDaQui = (r) => !!r && r.creato_da_contratto === caso.riferimento;
+
+  const propTrovata = (stato.proprieta || []).find((x) => x.id === wb.propertyId);
+  if ((wb.propCreata || creataDaQui(propTrovata)) && wb.propertyId) {
+    const usi = usatoAltrove(stato, wb.propertyId, senzaContratti);
+    esito.immobile = propTrovata
+      ? {
+        id: propTrovata.id,
+        nome: propTrovata.nome || '(senza nome)',
+        eliminabile: !usi.length,
+        usatoIn: usi,
+      }
+      : null;
+  }
+
+  const ownerTrovato = (stato.proprietari || []).find((x) => x.id === wb.ownerId);
+  if ((wb.ownerCreato || creataDaQui(ownerTrovato)) && wb.ownerId) {
+    const o = ownerTrovato;
+    // L'immobile di questa pratica punta al proprietario: non conta come uso
+    // esterno, perché sta per essere rimosso anche lui.
+    const usi = usatoAltrove(stato, wb.ownerId, senzaContratti)
+      .filter((d) => !(esito.immobile?.eliminabile && d.startsWith('proprieta[')));
+    esito.proprietario = o
+      ? {
+        id: o.id,
+        nome: [o.nome, o.cognome].filter(Boolean).join(' ') || o.ragione_sociale || '(senza nome)',
+        eliminabile: !usi.length,
+        usatoIn: usi,
+      }
+      : null;
+  }
+
+  return esito;
+}
+
+/**
+ * Rimuove dalle anagrafiche ciò che la pratica aveva scritto.
+ * Non tocca il documento della pratica né i file su R2: quelli li gestisce
+ * la rotta, che sa anche come parlare con R2.
+ */
+async function eliminaScritture(getDb, caso) {
+  const col = await statoCol(getDb);
+  const piano = await anteprimaEliminazione(getDb, caso);
+  const wb = caso.writeBack || {};
+  const fatto = { rigaContratto: false, immobile: false, proprietario: false, coprops: 0, tenuti: [], ripristinato: false };
+
+  // Prima di togliere la riga del rinnovo, rimette in vigore quella che aveva
+  // sostituito: altrimenti l'immobile resterebbe senza alcun contratto.
+  fatto.ripristinato = await ripristinaContrattoRinnovato(col, caso);
+
+  if (piano.rigaContratto) {
+    await col.updateOne(
+      { _id: DOC_STATO },
+      { $pull: { contratti: { pratica_rif: caso.riferimento } } }
+    );
+    fatto.rigaContratto = true;
+  }
+
+  // Comproprietari aggiunti a un proprietario che esisteva già: il
+  // proprietario resta, i comproprietari portati da questa pratica no.
+  const aggiunti = wb.copropsAggiunti || [];
+  if (aggiunti.length && wb.ownerId && !wb.ownerCreato) {
+    const s = await col.findOne({ _id: DOC_STATO }, { projection: { proprietari: 1 } });
+    const o = (s?.proprietari || []).find((x) => x.id === wb.ownerId);
+    if (o) {
+      const daTogliere = new Set(aggiunti.map((c) => (c.cf || c.nome || '').toUpperCase()));
+      const restano = (o.coprops || []).filter((c) => {
+        const chiavi = [
+          String(c.cf || '').toUpperCase(),
+          `${c.nome || ''} ${c.cognome || ''}`.replace(/\s+/g, ' ').trim().toUpperCase(),
+        ].filter(Boolean);
+        return !chiavi.some((k) => daTogliere.has(k));
+      });
+      fatto.coprops = (o.coprops || []).length - restano.length;
+      if (fatto.coprops) await aggiornaElemento(col, 'proprietari', wb.ownerId, { coprops: restano });
+    }
+  }
+
+  if (piano.immobile) {
+    if (piano.immobile.eliminabile) {
+      await col.updateOne({ _id: DOC_STATO }, { $pull: { proprieta: { id: piano.immobile.id } } });
+      fatto.immobile = true;
+    } else {
+      fatto.tenuti.push(`immobile "${piano.immobile.nome}" (usato da ${piano.immobile.usatoIn[0]})`);
+    }
+  }
+
+  if (piano.proprietario) {
+    if (piano.proprietario.eliminabile) {
+      await col.updateOne({ _id: DOC_STATO }, { $pull: { proprietari: { id: piano.proprietario.id } } });
+      fatto.proprietario = true;
+    } else {
+      fatto.tenuti.push(`proprietario "${piano.proprietario.nome}" (usato da ${piano.proprietario.usatoIn[0]})`);
+    }
+  }
+
+  return fatto;
+}
+
+/* ------------------------------------------------------------------ *
+ * Pulizia dei residui
+ * ------------------------------------------------------------------ */
+
+/**
+ * Cerca in anagrafica quello che è rimasto appeso a pratiche che non ci
+ * sono più.
+ *
+ * Succede dopo le prove, o se una pratica viene eliminata quando il suo
+ * immobile risultava ancora usato e poi quell'uso sparisce. Si distingue fra
+ * due gradi di certezza, perché non sono la stessa cosa:
+ *
+ * - "orfani": portano la firma `creato_da_contratto` di una pratica che non
+ *   esiste più. Qui si sa con certezza da dove vengono.
+ * - "inutilizzati": nessuno li nomina da nessuna parte, ma non portano
+ *   firma. Possono essere residui di prove fatte prima, oppure un
+ *   proprietario inserito a mano e non ancora attivo: si elencano, non si
+ *   cancellano da soli.
+ *
+ * In nessuno dei due casi si rimuove qualcosa di cui esista un uso.
+ */
+async function anteprimaPulizia(getDb, riferimentiVivi) {
+  const col = await statoCol(getDb);
+  const stato = (await col.findOne({ _id: DOC_STATO })) || {};
+  const vivi = new Set(riferimentiVivi || []);
+
+  const contratti = stato.contratti || [];
+  const proprieta = stato.proprieta || [];
+  const proprietari = stato.proprietari || [];
+
+  // Righe di contratto che puntano a una pratica sparita.
+  const contrattiOrfani = contratti
+    .filter((k) => k.pratica_rif && !vivi.has(k.pratica_rif))
+    .map((k) => ({
+      id: k.id,
+      pratica: k.pratica_rif,
+      proprietario: (() => {
+        const o = proprietari.find((x) => x.id === k.owner_id);
+        return o ? [o.nome, o.cognome].filter(Boolean).join(' ') || o.ragione_sociale || k.owner_id : k.owner_id;
+      })(),
+      data: k.data || null,
+    }));
+
+  // Le righe orfane stanno per sparire: non devono far sembrare "usati"
+  // il proprietario e l'immobile che nominano.
+  const idOrfani = new Set(contrattiOrfani.map((k) => k.id));
+  const statoSenzaOrfani = {
+    ...stato,
+    contratti: contratti.filter((k) => !idOrfani.has(k.id)),
+  };
+
+  const schede = (elenco, tipo, istantanea) => {
+    const orfani = [];
+    const inutilizzati = [];
+    for (const r of elenco) {
+      const usi = usatoAltrove(istantanea, r.id, {});
+      if (usi.length) continue;
+      const nome = tipo === 'proprieta'
+        ? (r.nome || '(senza nome)')
+        : ([r.nome, r.cognome].filter(Boolean).join(' ') || r.ragione_sociale || '(senza nome)');
+      const voce = { id: r.id, nome, pratica: r.creato_da_contratto || null };
+      if (r.creato_da_contratto && !vivi.has(r.creato_da_contratto)) orfani.push(voce);
+      else if (!r.creato_da_contratto) inutilizzati.push(voce);
+    }
+    return { orfani, inutilizzati };
+  };
+
+  const imm = schede(proprieta, 'proprieta', statoSenzaOrfani);
+
+  /* I proprietari si valutano su un'istantanea senza gli immobili che
+   * possono essere rimossi — tutti e due i gruppi, non solo quelli certi.
+   *
+   * Altrimenti un proprietario di prova non comparirebbe mai nell'elenco:
+   * il suo unico immobile lo cita, e finché quell'immobile è in piedi lui
+   * risulta "in uso". Si finiva per poter togliere Villa Roma e non il suo
+   * proprietario, che restava in anagrafica senza niente attaccato. */
+  const idImmFuori = new Set([...imm.orfani, ...imm.inutilizzati].map((x) => x.id));
+  const statoSenzaImmobili = {
+    ...statoSenzaOrfani,
+    proprieta: (statoSenzaOrfani.proprieta || []).filter((p) => !idImmFuori.has(p.id)),
+  };
+  const own = schede(proprietari, 'proprietari', statoSenzaImmobili);
+
+  /* Da quali immobili dipende la rimovibilità di ciascun proprietario: il
+   * modulo li usa per tenere coerente la selezione, perché un proprietario
+   * non si può togliere lasciando in piedi un immobile che lo nomina. */
+  for (const o of [...own.orfani, ...own.inutilizzati]) {
+    o.dipendeDa = (statoSenzaOrfani.proprieta || [])
+      .filter((p) => idImmFuori.has(p.id) && usatoAltrove({ x: p }, o.id, {}).length)
+      .map((p) => p.id);
+  }
+
+  return {
+    contrattiOrfani,
+    immobiliOrfani: imm.orfani,
+    immobiliInutilizzati: imm.inutilizzati,
+    proprietariOrfani: own.orfani,
+    proprietariInutilizzati: own.inutilizzati,
+    totale: contrattiOrfani.length + imm.orfani.length + own.orfani.length,
+  };
+}
+
+/**
+ * Rimuove i residui indicati. Ogni id viene ricontrollato qui: l'elenco
+ * arriva dal browser, e fra l'anteprima e la conferma può essere cambiato
+ * qualcosa — o l'elenco stesso.
+ */
+async function applicaPulizia(getDb, riferimentiVivi, scelte = {}) {
+  const col = await statoCol(getDb);
+  const piano = await anteprimaPulizia(getDb, riferimentiVivi);
+  const fatto = { contratti: 0, immobili: 0, proprietari: 0, rifiutati: [] };
+
+  const ammessi = (gruppi, chiesti) => {
+    const validi = new Map();
+    gruppi.flat().forEach((v) => validi.set(v.id, v));
+    return (chiesti || []).filter((id) => {
+      if (validi.has(id)) return true;
+      fatto.rifiutati.push(id);
+      return false;
+    });
+  };
+
+  for (const id of ammessi([piano.contrattiOrfani], scelte.contratti)) {
+    await col.updateOne({ _id: DOC_STATO }, { $pull: { contratti: { id } } });
+    fatto.contratti += 1;
+  }
+  for (const id of ammessi([piano.immobiliOrfani, piano.immobiliInutilizzati], scelte.immobili)) {
+    await col.updateOne({ _id: DOC_STATO }, { $pull: { proprieta: { id } } });
+    fatto.immobili += 1;
+  }
+  /* I proprietari per ultimi, e verificati sullo stato REALE di adesso.
+   *
+   * L'anteprima sconta gli immobili che si potrebbero rimuovere, perché
+   * altrimenti un proprietario non comparirebbe mai nell'elenco. Ma qui
+   * conta solo cosa è rimasto davvero: se l'immobile che lo nomina non è
+   * stato selezionato ed è ancora in piedi, togliere il proprietario
+   * lascerebbe quell'immobile a puntare a un id che non esiste. */
+  const statoOra = (await col.findOne({ _id: DOC_STATO })) || {};
+  const idCandidati = new Set(
+    [...piano.proprietariOrfani, ...piano.proprietariInutilizzati].map((v) => v.id)
+  );
+  for (const id of (scelte.proprietari || [])) {
+    const usi = idCandidati.has(id)
+      ? usatoAltrove(statoOra, id, { escludi: ['contratti'] })
+      : ['non in elenco'];
+    if (usi.length) { fatto.rifiutati.push(id); continue; }
+    await col.updateOne({ _id: DOC_STATO }, { $pull: { proprietari: { id } } });
+    fatto.proprietari += 1;
+  }
+
+  return fatto;
+}
+
+/**
+ * Elenca i campi che DAC7, CU e 770 richiedono e che risultano ancora vuoti.
+ * Non blocca la firma — un contratto valido non può dipendere da un campo
+ * fiscale — ma lascia traccia nell'audit e permette al backoffice di
+ * segnalarlo invece di scoprirlo a gennaio.
+ */
+function campiFiscaliMancanti(caso) {
   const m = caso.mandante || {};
-  const cop = (caso.comproprietari || [])
-    .filter((c) => c.nome || c.cognome)
-    .map((c) => `${[c.nome, c.cognome].filter(Boolean).join(' ')} — CF ${c.cf || 'mancante'}, quota ${c.quota || '?'}%`);
+  const i = caso.immobile || {};
+  const azienda = m.tipoSoggetto === 'azienda';
+  const mancanti = [];
 
-  const riga = (etichetta, valore) =>
-    valore ? `<tr><td style="padding:2px 10px 2px 0;color:#666">${etichetta}</td><td>${valore}</td></tr>` : '';
+  const chiedi = (valore, etichetta) => { if (vuoto(valore)) mancanti.push(etichetta); };
 
-  const htmlInterno = `
-    <div style="font-family:Helvetica,Arial,sans-serif;color:#1a1a1a;max-width:620px">
-      <p><strong>${caso.riferimento}</strong> firmato da
-         ${nomeMandante(m) || caso.email}.</p>
-      <table style="font-size:13px;border-collapse:collapse">
-        ${riga('Struttura', caso.nomeStruttura)}
-        ${riga('Email', caso.email)}
-        ${riga('CF / P.IVA', m.cf || m.piva || '')}
-        ${riga('IBAN', m.iban)}
-        ${riga('Immobile', [caso.immobile?.viaNome, caso.immobile?.comune].filter(Boolean).join(', '))}
-        ${riga('CIN', caso.immobile?.cin)}
-        ${riga('Quota del firmatario', m.quota ? m.quota + '%' : '')}
-      </table>
-      ${cop.length ? `<p style="font-size:13px"><strong>Comproprietari</strong><br>${cop.join('<br>')}</p>` : ''}
-      ${elenco.length
-        ? `<p style="font-size:13px"><strong>Documenti in allegato</strong><br>· ${elenco.join('<br>· ')}</p>`
-        : '<p style="font-size:13px;color:#9c2231"><strong>Nessun documento allegato</strong> — da verificare in archivio.</p>'}
-      ${nonAllegati.length
-        ? `<p style="font-size:13px"><strong>Troppo grandi per l’allegato</strong>, link valido una settimana:<br>${
-            nonAllegati.map((x) => x.url
-              ? `· <a href="${x.url}">${x.voce}</a>`
-              : `· ${x.voce} (link non disponibile)`).join('<br>')}</p>`
-        : ''}
-      <p style="font-size:12px;color:#666">SHA-256 del PDF: ${caso.pdfFinale?.sha256 || ''}</p>
-    </div>`;
+  if (azienda) {
+    chiedi(m.ragioneSociale, 'ragione sociale');
+    chiedi(m.piva || m.cf, 'partita IVA');
+    chiedi(m.legaleRapp, 'legale rappresentante');
+  } else {
+    // Sesso e data di nascita si ricavano dal codice fiscale: si segnalano
+    // solo se manca anche quello, altrimenti sarebbe un allarme per un dato
+    // che il write-back ha già scritto.
+    const da = datiDaCodiceFiscale(m.cf);
+    chiedi(m.nome, 'nome');
+    chiedi(m.cognome, 'cognome');
+    chiedi(m.cf, 'codice fiscale');
+    chiedi(m.sesso || da.sesso, 'sesso');
+    chiedi(m.dataNascita || da.dataNascita, 'data di nascita');
+    chiedi(m.comuneNascita, 'comune di nascita');
+    chiedi(m.provNascita, 'provincia di nascita');
+  }
 
-  await resend.emails.send({
-    from: FROM, to: 'info@houzly.it',
-    subject: `[Contratti] ${caso.riferimento} firmato — ${nomeMandante(m) || caso.email}`,
-    html: htmlInterno,
-    attachments: [contratto, ...attachments],
+  // Comproprietari: gli stessi dati servono alla loro CU e alla DAC7.
+  (caso.comproprietari || []).forEach((c, k) => {
+    if (!c || (!c.nome && !c.cognome)) return;
+    const chi = [c.nome, c.cognome].filter(Boolean).join(' ') || `comproprietario ${k + 1}`;
+    const da = datiDaCodiceFiscale(c.cf);
+    const suo = (valore, etichetta) => { if (vuoto(valore)) mancanti.push(`${etichetta} di ${chi}`); };
+    suo(c.cf, 'codice fiscale');
+    suo(c.sesso || da.sesso, 'sesso');
+    suo(c.dataNascita || da.dataNascita, 'data di nascita');
+    suo(c.comuneNascita, 'comune di nascita');
+    suo(c.via, 'indirizzo');
+    suo(c.cap, 'CAP');
+    suo(c.comune, 'comune');
+    suo(c.provincia, 'provincia');
+    suo(c.iban, 'IBAN');
   });
+  chiedi(m.via, 'indirizzo');
+  chiedi(m.cap, 'CAP');
+  chiedi(m.comune, 'comune');
+  chiedi(m.provincia, 'provincia');
+  chiedi(m.iban, 'IBAN');
+
+  chiedi(i.cin, 'CIN immobile');
+  chiedi(i.catComune, 'comune catastale');
+  chiedi(i.catFoglio, 'foglio');
+  chiedi(i.catPart, 'particella');
+  chiedi(i.catSub, 'subalterno');
+  chiedi(i.catCat, 'categoria catastale');
+
+  return mancanti;
 }
 
 module.exports = {
-  createContractsAdminRouter,
-  createContractsPublicRouter,
-  GIORNI_VALIDITA,
-  // Esposte per i test: sono le regole che decidono se si può firmare.
-  documentiRichiesti,
-  allegatiMancanti,
+  applicaWriteBack,
+  datiRinnovo,
+  ripristinaContrattoRinnovato,
+  anteprimaEliminazione,
+  eliminaScritture,
+  anteprimaPulizia,
+  applicaPulizia,
+  datiDaCodiceFiscale,
+  nomeProprieta,
+  rigaContratto,
+  campiFiscaliMancanti,
+  campiProprietario,
+  campiProprieta,
+  campiCoproprietario,
 };
