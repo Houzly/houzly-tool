@@ -239,7 +239,8 @@ select:disabled{opacity:.6}
           <option value="">— Nuovo proprietario, non ancora in anagrafica —</option>
         </select>
         <div class="hint" id="n-owner-hint">Scegliendo un proprietario esistente,
-          compenso e profilo fiscale si precompilano dal suo profilo.</div></label>
+          compenso e profilo fiscale si precompilano dal suo profilo. Con un proprietario
+          nuovo l'immobile è sempre nuovo.</div></label>
 
       <label><span>Immobile</span>
         <select id="n-prop" onchange="propScelta()">
@@ -583,9 +584,11 @@ function riempiImmobili(){
   const ownerId = V('n-owner');
   const sel = document.getElementById('n-prop');
   const precedente = sel.value;
+  // Con un proprietario nuovo si può solo creare un immobile nuovo: legare
+  // al contratto la casa di un altro proprietario ne sovrascriverebbe i dati.
   const lista = ownerId
     ? ANAG.proprieta.filter(p => p.ownerId === ownerId)
-    : ANAG.proprieta;
+    : [];
   sel.innerHTML = '<option value="">— Nuovo immobile, non ancora in anagrafica —</option>' +
     lista.map(p => `<option value="${esc(p.id)}">${esc(p.nome)}</option>`).join('');
   if(lista.some(p => p.id === precedente)) sel.value = precedente;
@@ -1277,6 +1280,8 @@ async function elimina(rif){
   if(d.rigaContratto) fatto.push('riga di contratto');
   if(d.coprops) fatto.push(d.coprops + ' co-proprietari');
   if(d.immobile) fatto.push('immobile');
+  if(d.schedeRipristinate && d.schedeRipristinate.length)
+    fatto.push('dati di ' + d.schedeRipristinate.join(' e ') + ' rimessi com\u2019erano');
   if(d.proprietario) fatto.push('proprietario');
   mostra(fatto.join(', '));
   if(d.tenuti && d.tenuti.length)
