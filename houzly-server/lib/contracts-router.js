@@ -11,11 +11,11 @@
 
 const express = require('express');
 const { getTemplate, VERSIONE_ATTIVA } = require('../templates');
-const { risolviTemplate, generaPdf, nomeMandante } = require('./pdf-generator');
+const { risolviTemplate, generaPdf, nomeMandante, clausolePratica, dataIt } = require('./pdf-generator');
 const store = require('./contracts-store');
 const {
   applicaWriteBack, campiFiscaliMancanti, anteprimaEliminazione, eliminaScritture,
-  anteprimaPulizia, applicaPulizia,
+  anteprimaPulizia, applicaPulizia, datiRinnovo,
 } = require('./contracts-writeback');
 
 /** Sede di Houzly: luogo di conclusione di ogni contratto. */
@@ -149,7 +149,10 @@ function allegatiMancanti(caso) {
       mancanti.push({ soggetto: d.soggetto, etichetta: d.etichetta, tipo });
     }
   }
-  if (!(caso.allegati || []).some((a) => a.tipo === 'visura')) {
+  // Nel rinnovo la visura l'abbiamo già dal contratto precedente e l'immobile
+  // è lo stesso: si chiede di nuovo solo il documento d'identità, che può
+  // essere scaduto e identifica chi firma oggi.
+  if (!caso.rinnovo && !(caso.allegati || []).some((a) => a.tipo === 'visura')) {
     mancanti.push({ soggetto: null, etichetta: 'Immobile', tipo: 'visura' });
   }
   return mancanti;
@@ -188,8 +191,35 @@ const CAMPI_IMMOBILE = [
 const CAMPI_CONDIZIONI = [
   'commissione', 'compensoPerc', 'regimeIva', 'regimeIvaCodice', 'ritenuta',
   'durata', 'durataAnni', 'preavvisoRecesso', 'sogliaSpesa', 'pattuizioni',
-  'verde', 'piscina',
+  'verde', 'piscina', 'scadenzaFissa', 'articoliAggiuntivi',
 ];
+
+/** Massimo di articoli aggiuntivi per contratto, e lunghezze ammesse. */
+const MAX_ARTICOLI = 12;
+
+/**
+ * Articoli aggiuntivi dell'art. 20: titolo, testo e se vanno approvati con la
+ * seconda firma. Si tengono solo quelli con un testo; il resto è rumore.
+ */
+function normalizzaArticoli(lista) {
+  if (!Array.isArray(lista)) return [];
+  return lista
+    .map((a) => ({
+      titolo: String((a && a.titolo) || '').trim().slice(0, 150),
+      testo: String((a && a.testo) || '').trim().slice(0, 4000),
+      vessatoria: !!(a && a.vessatoria),
+    }))
+    .filter((a) => a.testo)
+    .slice(0, MAX_ARTICOLI);
+}
+
+/** Data di scadenza fissa: solo AAAA-MM-GG valida, altrimenti nessuna. */
+function normalizzaScadenza(v) {
+  const s = String(v || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return null;
+  const d = new Date(s + 'T00:00:00Z');
+  return Number.isNaN(d.getTime()) ? null : s;
+}
 
 /** Il tipo soggetto arriva dal backoffice: il proprietario non lo cambia. */
 const CAMPI_MANDANTE_CLIENTE = CAMPI_MANDANTE.filter((c) => c !== 'tipoSoggetto');
@@ -233,6 +263,10 @@ function normalizzaCondizioni(c = {}, template) {
     pattuizioni: String(c.pattuizioni || '').trim().slice(0, 4000),
     verde: !!c.verde,
     piscina: !!c.piscina,
+    // Con una data fissa l'art. 4.1 dice "sino al …, senza rinnovo tacito"
+    // e la durata in anni non compare nel testo.
+    scadenzaFissa: normalizzaScadenza(c.scadenzaFissa),
+    articoliAggiuntivi: normalizzaArticoli(c.articoliAggiuntivi),
   };
 }
 
@@ -274,21 +308,44 @@ function vistaPubblica(caso) {
     // né il flag ritenuta, che sono scelte fiscali già risolte nel testo.
     condizioni: {
       commissione: caso.condizioni?.commissione,
-      durata: caso.condizioni?.durata,
+      durata: caso.condizioni?.scadenzaFissa
+        ? `fino al ${dataIt(caso.condizioni.scadenzaFissa)}, senza rinnovo tacito`
+        : caso.condizioni?.durata,
       verde: !!caso.condizioni?.verde,
       piscina: !!caso.condizioni?.piscina,
     },
+    // Il modulo di firma lo usa per dire che è un rinnovo, che i dati sono
+    // già compilati e che la visura non serve.
+    rinnovo: caso.rinnovo ? { data: caso.rinnovo.data || null } : null,
     tipoSoggetto: caso.mandante?.tipoSoggetto || 'persona_fisica',
     firmato: caso.stato === 'firmata',
     scadenzaAt: caso.scadenzaAt,
   };
 }
 
+/** Stessa lista che finisce nel PDF: la calcola il generatore, per entrambi. */
 function elencoClausole(caso) {
   const t = getTemplate(caso.templateVersione || VERSIONE_ATTIVA);
-  return t.clausoleVessatorie.elenco
-    .filter((c) => c.key !== 'art11bis' || caso.condizioni?.verde || caso.condizioni?.piscina)
-    .map((c) => ({ key: c.key, label: c.label }));
+  return clausolePratica(t, caso).map((c) => ({ key: c.key, label: c.label }));
+}
+
+/**
+ * Sul contratto rinnovato, se era una pratica digitale, si annota chi l'ha
+ * sostituito: la pagina Contratti lo mostra e non propone un secondo rinnovo.
+ * La pratica vecchia resta "firmata": è un documento sottoscritto e quello
+ * stato non cambia; si aggiunge solo il riferimento.
+ */
+async function segnaPraticaRinnovata(getDb, caso) {
+  const vecchia = caso.rinnovo && caso.rinnovo.praticaRif;
+  if (!vecchia || vecchia === caso.riferimento) return;
+  const col = await store.cases(getDb);
+  await col.updateOne(
+    { riferimento: vecchia },
+    {
+      $set: { rinnovataDa: caso.riferimento, rinnovataIl: new Date().toISOString() },
+      $push: { audit: store.eventoAudit(`Contratto rinnovato dalla pratica ${caso.riferimento}`, null) },
+    }
+  );
 }
 
 /* ══════════════════════════════════════════════════════════════════ *
@@ -304,10 +361,36 @@ function createContractsAdminRouter(deps) {
     try {
       const {
         email, nomeStruttura, ownerId, propertyId,
-        condizioni, mandante, immobile, comproprietari, inviaSubito,
+        condizioni, mandante, immobile, comproprietari, inviaSubito, rinnovo,
       } = req.body || {};
       if (!email || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
         return res.status(400).json({ ok: false, error: 'email_non_valida' });
+      }
+
+      /* — rinnovo —
+       * Si parte dall'anagrafica: proprietario, immobile e comproprietari del
+       * contratto in vigore arrivano già compilati nel modulo di firma. Le
+       * condizioni invece sono quelle decise ora nel backoffice. */
+      let base = null;
+      if (rinnovo && rinnovo.contrattoId) {
+        base = await datiRinnovo(getDb, String(rinnovo.contrattoId), {
+          propertyId: propertyId || null,
+          tipoSoggetto: mandante && mandante.tipoSoggetto,
+        });
+        if (!base) return res.status(404).json({ ok: false, error: 'contratto_da_rinnovare_non_trovato' });
+
+        // Un rinnovo alla volta per lo stesso contratto: due link aperti
+        // porterebbero a due firme che si sostituiscono a vicenda.
+        const aperta = await (await store.cases(getDb)).findOne({
+          'rinnovo.contrattoId': base.rinnovo.contrattoId,
+          stato: { $in: ['bozza', 'inviata', 'in_compilazione'] },
+        }, { projection: { riferimento: 1 } });
+        if (aperta) {
+          return res.status(409).json({ ok: false, error: 'rinnovo_gia_in_corso', riferimento: aperta.riferimento });
+        }
+        if (base.contratto.stato === 'rinnovato') {
+          return res.status(409).json({ ok: false, error: 'contratto_gia_rinnovato', da: base.contratto.rinnovato_da });
+        }
       }
 
       const template = getTemplate(VERSIONE_ATTIVA);
@@ -318,27 +401,35 @@ function createContractsAdminRouter(deps) {
         riferimento,
         stato: 'bozza',
         email: String(email).trim().toLowerCase(),
-        nomeStruttura: nomeStruttura || null,
+        nomeStruttura: nomeStruttura || (base && base.nomeStruttura) || null,
         // Legame con l'anagrafica: è su questi id che scriverà il write-back
         // alla firma. Vuoti per un cliente nuovo: i record si creano allora.
-        ownerId: ownerId || null,
-        propertyId: propertyId || null,
+        ownerId: (base && base.ownerId) || ownerId || null,
+        propertyId: (base && base.propertyId) || propertyId || null,
+        rinnovo: base ? base.rinnovo : null,
         templateVersione: VERSIONE_ATTIVA,
         tokenHash,
         scadenzaAt: new Date(Date.now() + GIORNI_VALIDITA * 86400000).toISOString(),
         condizioni: normalizzaCondizioni(condizioni, template),
-        mandante: filtra(mandante, CAMPI_MANDANTE),
-        immobile: filtra(immobile, CAMPI_IMMOBILE),
-        comproprietari: Array.isArray(comproprietari)
+        // Nel rinnovo i dati dell'anagrafica fanno da base e quello che arriva
+        // dal backoffice (il tipo soggetto) ci va sopra.
+        mandante: filtra({ ...(base ? base.mandante : {}), ...(mandante || {}) }, CAMPI_MANDANTE),
+        immobile: filtra({ ...(base ? base.immobile : {}), ...(immobile || {}) }, CAMPI_IMMOBILE),
+        comproprietari: Array.isArray(comproprietari) && comproprietari.length
           ? comproprietari.slice(0, 9).map((c) => filtra(c, CAMPI_COMPROPRIETARIO))
-          : [],
+          : (base ? base.comproprietari.slice(0, 9).map((c) => filtra(c, CAMPI_COMPROPRIETARIO)) : []),
         pagamento: { modalita: 'unico' },
         allegati: [],
         clausole1341: {},
         firme: {},
         pdfFinale: null,
         templateSnapshot: null,
-        audit: [store.eventoAudit('Pratica creata dal backoffice', null)],
+        audit: [store.eventoAudit(
+          base
+            ? `Pratica di rinnovo creata dal backoffice (contratto ${base.rinnovo.praticaRif || 'del ' + (dataIt(base.rinnovo.data) || '?')})`
+            : 'Pratica creata dal backoffice',
+          null
+        )],
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       };
@@ -385,9 +476,9 @@ function createContractsAdminRouter(deps) {
       const db = await getDb();
       const stato = await db.collection('db').findOne(
         { _id: 'main' },
-        { projection: { proprietari: 1, proprieta: 1 } }
+        { projection: { proprietari: 1, proprieta: 1, contratti: 1 } }
       );
-      if (!stato) return res.json({ ok: true, proprietari: [], proprieta: [] });
+      if (!stato) return res.json({ ok: true, proprietari: [], proprieta: [], contratti: [] });
 
       const proprietari = (stato.proprietari || []).map((o) => ({
         id: o.id,
@@ -408,7 +499,31 @@ function createContractsAdminRouter(deps) {
         indirizzo: p.indirizzo || '',
       })).sort((a, b) => a.nome.localeCompare(b.nome, 'it'));
 
-      res.json({ ok: true, proprietari, proprieta });
+      // Contratti, per il rinnovo: solo i campi che servono a riconoscerli e
+      // a ripartire dalle loro condizioni. Anche quelli cartacei, travasati
+      // dall'archivio: sono quelli che si rinnovano per primi.
+      const contratti = (stato.contratti || []).map((k) => ({
+        id: k.id,
+        ownerId: k.owner_id || null,
+        propIds: k.prop_ids || [],
+        perc: k.perc != null ? k.perc : null,
+        iva: k.iva || 'inclusa',
+        ritenuta: k.ritenuta !== false,
+        durata: k.durata || 1,
+        preavviso: k.preavviso || 6,
+        soglia: k.soglia != null ? k.soglia : 50,
+        extra: k.extra || '',
+        data: k.data || null,
+        praticaRif: k.pratica_rif || null,
+        stato: k.stato || '',
+        rinnovatoDa: k.rinnovato_da || null,
+        verde: !!k.verde,
+        piscina: !!k.piscina,
+        scadenzaFissa: k.scadenza_fissa || null,
+        articoliAggiuntivi: k.articoli_aggiuntivi || [],
+      }));
+
+      res.json({ ok: true, proprietari, proprieta, contratti });
     } catch (e) {
       console.error('[contracts/anagrafiche]', e);
       res.status(500).json({ ok: false, error: e.message });
@@ -571,6 +686,17 @@ function createContractsAdminRouter(deps) {
 
       const scritture = await eliminaScritture(getDb, caso);
 
+      // Eliminando un rinnovo, la pratica che aveva sostituito torna quella in vigore.
+      if (caso.rinnovo && caso.rinnovo.praticaRif) {
+        await col.updateOne(
+          { riferimento: caso.rinnovo.praticaRif, rinnovataDa: caso.riferimento },
+          {
+            $unset: { rinnovataDa: '', rinnovataIl: '' },
+            $push: { audit: store.eventoAudit(`Rinnovo ${caso.riferimento} eliminato: contratto di nuovo in vigore`, null) },
+          }
+        );
+      }
+
       // File su R2. Un fallimento qui non ferma l'eliminazione: resterebbe
       // una pratica a metà, peggio di un file orfano nel bucket.
       const chiavi = [
@@ -629,6 +755,7 @@ function createContractsAdminRouter(deps) {
 
       const esito = await applicaWriteBack(getDb, caso);
       const mancanti = campiFiscaliMancanti(caso);
+      if (caso.rinnovo) await segnaPraticaRinnovata(getDb, caso);
 
       /* Chi ha creato proprietario e immobile non si riscrive a ogni giro.
        *
@@ -1139,6 +1266,12 @@ function createContractsPublicRouter(deps) {
             },
           }
         );
+        if (casoFirmato.rinnovo) {
+          await segnaPraticaRinnovata(getDb, casoFirmato);
+          await store.pushAudit(getDb, { _id: caso._id }, store.eventoAudit(
+            `Rinnovo: contratto precedente ${writeBack.rinnovo && writeBack.rinnovo.modo === 'immobile'
+              ? 'aggiornato (immobile tolto dal contratto vecchio)' : 'archiviato come rinnovato'}`, req));
+        }
         console.log(`[sign/firma] write-back ${caso.riferimento} → owner ${writeBack.ownerId}, prop ${writeBack.propertyId}`);
       } catch (err) {
         console.error('[sign/firma] write-back FALLITO:', err.message);
@@ -1179,16 +1312,23 @@ const FROM = process.env.RESEND_FROM_CONTRATTI || 'Houzly <contratti@houzly.it>'
 
 async function inviaInvito({ resend, email, link, caso, baseUrl }) {
   const struttura = caso.nomeStruttura ? ` per ${caso.nomeStruttura}` : '';
+  const rinnovo = !!caso.rinnovo;
+  const apertura = rinnovo
+    ? `<p>di seguito il link per firmare il <strong>rinnovo</strong> del contratto di mandato${struttura} con Houzly.</p>
+      <p>I suoi dati e quelli dell'immobile sono già compilati: le basterà controllarli,
+         correggere ciò che fosse cambiato, caricare il documento d'identità e firmare.
+         Può interrompere e riprendere in qualsiasi momento: i dati inseriti restano salvati.</p>`
+    : `<p>di seguito il link per completare e firmare il contratto di mandato${struttura} con Houzly.</p>
+      <p>Le verranno chiesti i dati anagrafici, i riferimenti catastali dell'immobile e alcuni
+         documenti. Può interrompere e riprendere in qualsiasi momento: i dati inseriti restano salvati.</p>`;
   const html = `
     <div style="font-family:Helvetica,Arial,sans-serif;color:#1a1a1a;max-width:560px">
       <p>Buongiorno,</p>
-      <p>di seguito il link per completare e firmare il contratto di mandato${struttura} con Houzly.</p>
-      <p>Le verranno chiesti i dati anagrafici, i riferimenti catastali dell'immobile e alcuni
-         documenti. Può interrompere e riprendere in qualsiasi momento: i dati inseriti restano salvati.</p>
+      ${apertura}
       <p style="margin:28px 0">
         <a href="${link}" style="background:#170046;color:#fff;padding:14px 28px;
            border-radius:6px;text-decoration:none;font-weight:bold;display:inline-block">
-          Compila e firma il contratto
+          ${rinnovo ? 'Controlla e firma il rinnovo' : 'Compila e firma il contratto'}
         </a>
       </p>
       <p style="font-size:13px;color:#666">
@@ -1209,7 +1349,9 @@ async function inviaInvito({ resend, email, link, caso, baseUrl }) {
     const r = await resend.emails.send({
       from: FROM,
       to: email,
-      subject: `Contratto di mandato Houzly${struttura} — da firmare`,
+      subject: rinnovo
+        ? `Rinnovo contratto di mandato Houzly${struttura} — da firmare`
+        : `Contratto di mandato Houzly${struttura} — da firmare`,
       html,
     });
     return { success: true, id: r.data?.id };
