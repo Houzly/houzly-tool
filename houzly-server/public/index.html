@@ -6769,7 +6769,7 @@ function genFatturaOspite(bid, dest){
     +'<tr class="total-final"><td colspan="3" style="text-align:right">TOTALE FATTURA (IVA incl. + TdS esente)</td><td></td><td class="r">'+eur(totF)+'</td></tr>'
     +'</tbody></table>'
     +'<div class="doc-total"><div class="doc-total-box"><div class="lbl">Totale Fattura</div><div class="val">'+eur(totF)+'</div></div></div>'
-    +'<div class="doc-footer">Pagamento: bonifico bancario entro 30 giorni &middot; SDI: '+CO.sdi+' &middot; '+CO.email+'</div></div>';
+    +'<div class="doc-footer">Pagamento: gi&agrave; incassato tramite '+escHtml(b.canale||'piattaforma di prenotazione')+' &middot; SDI: '+CO.sdi+' &middot; '+CO.email+'</div></div>'; // v117: niente "bonifico entro 30 giorni", l'ospite ha gi&agrave; pagato
   openPrintModal('Fattura Houzly &rarr; Ospite &mdash; '+num,html);
 }
 
@@ -6804,7 +6804,7 @@ function genFatturaAzienda(bid, dest){
     +'</tbody></table>'
     +'<div class="doc-total"><div class="doc-total-box"><div class="lbl">Totale Fattura</div><div class="val">'+eur(totF)+'</div></div></div>'
     +'<p style="font-size:11px;color:#666;font-style:italic;margin-top:-10px;margin-bottom:16px">IVA al 22% ai sensi del DPR 633/72. Pagamento soggetto a ritenuta d’acconto ove applicabile.</p>'
-    +'<div class="doc-footer">Pagamento: bonifico bancario entro 30 giorni &middot; SDI: '+CO.sdi+' &middot; '+CO.email+'</div></div>';
+    +'<div class="doc-footer">Pagamento: importo gi&agrave; trattenuto da Houzly sugli incassi della prenotazione &middot; SDI: '+CO.sdi+' &middot; '+CO.email+'</div></div>'; // v117
   openPrintModal('Fattura Houzly B2B &mdash; '+num,html);
 }
 
@@ -10356,8 +10356,11 @@ function openDestinatarioModal(bid, action) {
     document.getElementById('dest-cf-az').value   = b.az_cf      || '';
     document.getElementById('dest-sdi').value     = b.az_sdi     || '';
   }
-  // Default tab: azienda per fattura-azienda, privato per gli altri
-  setDestTipo(action === 'fattura-azienda' ? 'azienda' : 'privato');
+  // Default tab: azienda per fattura-azienda, privato per gli altri.
+  // v117: se nel check-in l'ospite ha chiesto la fattura a un'azienda, la fattura
+  // Houzly all'ospite parte già intestata all'azienda.
+  setDestTipo(action === 'fattura-azienda' || (action === 'fattura-ospite' && b.fattura_azienda_richiesta) ? 'azienda' : 'privato');
+  if(elSub && b.fattura_azienda_richiesta && action === 'fattura-ospite') elSub.innerHTML='&#127970; Nel check-in online l\'ospite ha chiesto la fattura intestata alla sua azienda: dati gi&agrave; compilati.';
   // Switch tipo: nascondo o mostro a seconda del flusso
   var tipoSwitcher = document.querySelector('.dest-tipo-switcher');
   if(tipoSwitcher) tipoSwitcher.style.display = (action === 'fattura-azienda') ? 'none' : 'flex';
@@ -16541,6 +16544,22 @@ async function ckiSyncBilling() {
       fill('ospite_prov', it.address_province);
       fill('ospite_email', it.email);
       if (!b.checkin_data_at || b.checkin_data_at !== it.submitted_at) { b.checkin_data_at = it.submitted_at; touched = true; }
+      // v117: l'ospite ha chiesto nel check-in la fattura intestata a un'azienda
+      var bc = it.billing && it.billing.type === 'company' ? it.billing.company : null;
+      if (bc) {
+        fill('az_ragione', bc.company_name);
+        fill('az_piva', bc.vat_number);
+        fill('az_sdi', bc.sdi_code || bc.pec || (bc.vat_country && bc.vat_country !== 'IT' ? 'XXXXXXX' : ''));
+        fill('az_ind', bc.address_street);
+        fill('az_cap', bc.address_zip);
+        fill('az_citta', bc.address_city);
+        fill('az_prov', bc.address_province);
+        fill('az_email', bc.pec);
+        if (bc.vat_country && bc.vat_country !== 'IT') fill('az_nazione', ckiCountryIt(bc.vat_country));
+        if (!b.fattura_azienda_richiesta) { b.fattura_azienda_richiesta = true; touched = true; }
+      } else if (it.billing && it.billing.type === 'guest' && b.fattura_azienda_richiesta) {
+        b.fattura_azienda_richiesta = false; touched = true;
+      }
       // v114: età all'arrivo di tutti gli ospiti registrati (imposta di soggiorno)
       if (Array.isArray(it.guest_ages) && it.guest_ages.length && (b.ospiti_eta || []).join(',') !== it.guest_ages.join(',')) { b.ospiti_eta = it.guest_ages.slice(); touched = true; }
       if (touched) changed++;
