@@ -95,6 +95,12 @@ main{max-width:560px;margin:-14px auto 0;padding:0 16px 120px;position:relative;
 .fade{animation:fd .35s ease both}
 @keyframes fd{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
 .hidden{display:none!important}
+/* v117: scelta fattura azienda */
+.choice{display:flex;gap:10px;margin-top:16px}
+.ch{flex:1;min-height:50px;border:1px solid var(--line);border-radius:10px;background:#fff;font-size:14px;cursor:pointer;color:var(--deep);padding:0 10px}
+.ch.on{border:2px solid var(--terra);background:#eaf3fd}
+.info{font-size:13px;line-height:1.6;color:var(--ink);background:var(--sand);border-radius:10px;padding:12px 14px;margin-bottom:4px}
+.info b{font-weight:500}
 .pv{position:fixed;inset:0;z-index:30;background:rgba(23,0,70,.45);display:flex;align-items:flex-end;justify-content:center}
 .pv-box{background:var(--white);width:100%;max-width:640px;max-height:88vh;border-radius:16px 16px 0 0;display:flex;flex-direction:column;animation:fd .3s ease both}
 .pv-hd{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:16px 20px;border-bottom:1px solid var(--line)}
@@ -201,8 +207,20 @@ c) Emettere i documenti fiscali relativi al soggiorno (esecuzione del contratto 
       invalid_document_number: 'Numero documento non valido',
       document_expired: 'Il documento risulta scaduto alla data di arrivo',
       invalid_zip: 'CAP non valido',
+      invalid_vat: 'Partita IVA non valida', invalid_sdi: 'Il codice SDI ha 7 caratteri', invalid_email: 'Indirizzo non valido',
     },
     wNameMismatch: 'Il codice fiscale non sembra corrispondere a nome e cognome. Se è corretto puoi proseguire.',
+    // v117: fattura intestata a un'azienda
+    bStep: 'Fattura', bTitle: 'Ti serve la fattura intestata a un’azienda?',
+    bIntro: 'Se viaggi per lavoro possiamo intestare i documenti fiscali del soggiorno alla tua società. Se non ti serve, prosegui pure.',
+    bNo: 'No, grazie', bYes: 'Sì, a un’azienda',
+    bNoNote: 'I documenti saranno intestati all’ospite principale, con i dati che inserirai tra poco.',
+    bInfo: '<b>Come ricevi i documenti</b><br>Per le locazioni brevi il totale del soggiorno è documentato in due parti:<br>· <b>ricevuta del proprietario</b> per il canone di locazione, con marca da bollo da 2 € quando l’importo supera 77,47 €;<br>· <b>fattura elettronica Houzly</b>, inviata tramite SdI, per servizi di gestione, commissione del portale e pulizie. L’imposta di soggiorno compare come voce esclusa da IVA ed è versata al Comune.<br>Riceverai i documenti dopo il check-out.',
+    b_company_name: 'Ragione sociale', b_vat_country: 'Paese della sede', b_vat_number: 'Partita IVA',
+    b_address_street: 'Indirizzo della sede', b_address_zip: 'CAP', b_address_city: 'Città',
+    b_address_province: 'Provincia', b_sdi_code: 'Codice univoco SDI', b_pec: 'PEC',
+    bSdiHint: '7 caratteri: lo trovi nei dati di fatturazione della tua azienda.',
+    billingRow: 'Documenti fiscali', billingGuest: 'Intestati all’ospite principale',
   },
   en: {
     welcome: n => `Welcome${n ? ', ' + n : ''}`,
@@ -266,8 +284,20 @@ c) To issue tax documents for the stay (performance of contract and legal obliga
       invalid_document_number: 'Invalid document number',
       document_expired: 'The document is expired on the arrival date',
       invalid_zip: 'Invalid postcode',
+      invalid_vat: 'Invalid VAT number', invalid_sdi: 'The SDI code has 7 characters', invalid_email: 'Invalid address',
     },
     wNameMismatch: 'The tax code does not seem to match the name. If it is correct you can continue.',
+    // v117: invoice to a company
+    bStep: 'Invoice', bTitle: 'Do you need the invoice in a company’s name?',
+    bIntro: 'If you are travelling for work, we can issue the tax documents for your stay to your company. If you don’t need this, just continue.',
+    bNo: 'No, thanks', bYes: 'Yes, to a company',
+    bNoNote: 'Documents will be issued to the main guest, using the details you are about to enter.',
+    bInfo: '<b>How you receive the documents</b><br>For short-term rentals in Italy the total of the stay is documented in two parts:<br>· <b>owner’s receipt</b> for the rent, with a €2 revenue stamp when the amount exceeds €77.47;<br>· <b>Houzly electronic invoice</b>, sent through the Italian SdI system, for management services, the booking platform fee and cleaning. The tourist tax is shown as a VAT-excluded item paid to the Municipality.<br>You will receive the documents after check-out.',
+    b_company_name: 'Company name', b_vat_country: 'Country of the registered office', b_vat_number: 'VAT number',
+    b_address_street: 'Registered office address', b_address_zip: 'Postcode', b_address_city: 'City',
+    b_address_province: 'Province', b_sdi_code: 'SDI recipient code', b_pec: 'PEC (certified email)',
+    bSdiHint: '7 characters, found in your company’s Italian e-invoicing details.',
+    billingRow: 'Tax documents', billingGuest: 'Issued to the main guest',
   },
 };
 
@@ -290,6 +320,8 @@ let view = 'welcome';  // welcome | guest | review | done | error
 let cur = 0;           // indice ospite corrente
 let busy = false;
 let errState = null;
+let billWants = null;  // v117: true = fattura intestata a un'azienda
+let billDraft = null;  // v117: valori digitati non ancora salvati (cambio lingua)
 
 const $ = s => document.querySelector(s);
 const app = $('#app');
@@ -366,7 +398,7 @@ function render() {
   document.documentElement.lang = lang;
   document.querySelectorAll('.lang button').forEach(b => b.classList.toggle('on', b.dataset.l === lang));
   window.scrollTo({ top: 0, behavior: 'instant' in window ? 'instant' : 'auto' });
-  ({ welcome: renderWelcome, guest: renderGuest, review: renderReview, done: renderDone, error: renderError })[view]();
+  ({ welcome: renderWelcome, billing: renderBilling, guest: renderGuest, review: renderReview, done: renderDone, error: renderError })[view]();
 }
 
 function renderError() {
@@ -396,12 +428,98 @@ function renderWelcome() {
     </div>
     <p class="muted fade" style="padding:0 6px">✦ ${t().docsHint}</p>`;
   setBar(`<button class="btn" id="go">${started ? t().resume : t().start}</button>`);
-  $('#go').onclick = () => {
+  // v117: prima degli ospiti si chiede se serve la fattura intestata a un'azienda
+  $('#go').onclick = () => { view = 'billing'; render(); };
+}
+
+// ─────────────────────────────────────────────────────────────
+// v117: Fattura intestata a un'azienda (facoltativa)
+// ─────────────────────────────────────────────────────────────
+const BILL_FIELDS = ['company_name', 'vat_country', 'vat_number', 'address_street', 'address_zip', 'address_city', 'address_province', 'sdi_code', 'pec'];
+
+function collectBilling() {
+  const data = {};
+  BILL_FIELDS.forEach(f => { data[f] = (app.querySelector(`[name="b_${f}"]`)?.value || '').trim() || null; });
+  if (data.vat_country && data.vat_country !== 'IT') { data.address_province = null; data.sdi_code = null; }
+  return data;
+}
+
+function renderBilling() {
+  const b = S.booking || {};
+  setHeader(t().bStep, t().bTitle, `${S.property?.name || ''} · ${t().stay(fmtDate(b.arrival), fmtDate(b.departure))}`);
+  if (billWants === null) billWants = !!(S.billing && S.billing.type === 'company');
+  const c = billDraft || (S.billing && S.billing.company) || {};
+  app.innerHTML = `
+    <div class="card fade">
+      <p class="p" style="margin-top:0">${t().bIntro}</p>
+      <div class="choice">
+        <button type="button" class="ch ${billWants ? '' : 'on'}" data-w="0">${t().bNo}</button>
+        <button type="button" class="ch ${billWants ? 'on' : ''}" data-w="1">${t().bYes}</button>
+      </div>
+      <p class="muted" id="bNoNote" style="margin-top:12px${billWants ? ';display:none' : ''}">${t().bNoNote}</p>
+    </div>
+    <div class="card fade" id="bForm"${billWants ? '' : ' style="display:none"'}>
+      <div class="info">${t().bInfo}</div>
+      <div class="grid">
+        ${field('b_company_name', c.company_name, { full: true, attrs: 'autocomplete="organization" maxlength="120"' })}
+        ${field('b_vat_country', c.vat_country || 'IT', { type: 'country', full: true })}
+        ${field('b_vat_number', c.vat_number, { cls: 'up', full: true, attrs: 'maxlength="15" autocomplete="off" spellcheck="false"' })}
+        ${field('b_address_street', c.address_street, { full: true, attrs: 'autocomplete="street-address"' })}
+        ${field('b_address_zip', c.address_zip, { cls: 'up', attrs: 'maxlength="12" autocomplete="postal-code"' })}
+        ${field('b_address_city', c.address_city, { attrs: 'autocomplete="address-level2"' })}
+        <div class="full" data-show="b-it">${field('b_address_province', c.address_province, { type: 'province' })}</div>
+        <div class="full" data-show="b-it">${field('b_sdi_code', c.sdi_code, { cls: 'up', hint: t().bSdiHint, attrs: 'maxlength="7" autocapitalize="characters" autocomplete="off" spellcheck="false"' })}</div>
+        ${field('b_pec', c.pec, { type: 'email', full: true, required: false, attrs: 'autocomplete="email"' })}
+      </div>
+    </div>`;
+  billDraft = null;
+  const sync = () => {
+    const it = (app.querySelector('[name="b_vat_country"]')?.value || 'IT') === 'IT';
+    app.querySelectorAll('[data-show="b-it"]').forEach(el => (el.style.display = it ? '' : 'none'));
+  };
+  app.querySelectorAll('.ch').forEach(btn => btn.onclick = () => {
+    billWants = btn.dataset.w === '1';
+    app.querySelectorAll('.ch').forEach(x => x.classList.toggle('on', x === btn));
+    $('#bForm').style.display = billWants ? '' : 'none';
+    $('#bNoNote').style.display = billWants ? 'none' : '';
+  });
+  app.querySelectorAll('#bForm select,#bForm input').forEach(el => {
+    el.addEventListener('change', sync);
+    el.addEventListener('input', () => el.closest('.f')?.classList.remove('bad'));
+  });
+  sync();
+  setBar(`<button class="btn ghost" id="prev" aria-label="${t().back}">←</button><button class="btn" id="nxt">${t().next}</button>`);
+  $('#prev').onclick = () => { view = 'welcome'; render(); };
+  $('#nxt').onclick = async () => {
+    if (!(await saveBilling())) return;
     const firstTodo = S.guests.findIndex(g => !g.is_ready);
-    if (firstTodo === -1) { view = 'review'; }
-    else { cur = firstTodo; view = 'guest'; }
+    if (firstTodo === -1) view = 'review'; else { cur = firstTodo; view = 'guest'; }
     render();
   };
+}
+
+async function saveBilling() {
+  if (busy) return false;
+  busy = true;
+  document.querySelectorAll('.bar .btn').forEach(b => (b.disabled = true));
+  try {
+    const body = billWants ? { wants_company: true, data: collectBilling() } : { wants_company: false };
+    const { status, data: res } = await api('POST', '/api/checkin/billing', body);
+    if (status === 401) { errState = 'expired'; view = 'error'; render(); return false; }
+    if (status === 409) { errState = 'closed'; view = 'error'; render(); return false; }
+    if (!res.ok) {
+      showErrors((res.field_errors || []).map(e => ({ field: 'b_' + e.field, code: e.code })), []);
+      toast(t().fixErrors);
+      return false;
+    }
+    S.billing = res.billing;
+    return true;
+  } catch (_) {
+    toast(t().errNet); return false;
+  } finally {
+    busy = false;
+    document.querySelectorAll('.bar .btn').forEach(b => (b.disabled = false));
+  }
 }
 
 // Campi del form ospite
@@ -512,7 +630,7 @@ function renderGuest() {
           <button class="btn" id="nxt">${isLast ? t().review : t().next}</button>`);
   $('#prev').onclick = async () => {
     if (!(await saveCurrent(false))) return;
-    if (hasPrev) cur--; else view = 'welcome';
+    if (hasPrev) cur--; else view = 'billing'; // v117: prima degli ospiti c'è la scelta fattura
     render();
   };
   $('#nxt').onclick = async () => {
@@ -587,7 +705,15 @@ async function saveCurrent(strict) {
 function renderReview() {
   setHeader(t().review, t().reviewTitle, t().reviewSub);
   const p = S.guests[0];
+  const bc = S.billing && S.billing.type === 'company' ? S.billing.company : null;
   app.innerHTML = `
+    <div class="card fade">
+      <div class="g-row click" data-bill="1">
+        <div class="g-n">€</div>
+        <div class="g-name">${t().billingRow}<small>${bc ? esc(bc.company_name + ' · ' + bc.vat_number) : t().billingGuest}</small></div>
+        <div class="st ok tick">✓</div>
+      </div>
+    </div>
     <div class="card fade">
       ${S.guests.map((g, i) => {
         const errs = (g.field_errors || []).filter(e => e.field !== 'privacy_consent');
@@ -601,7 +727,10 @@ function renderReview() {
       <label class="check"><input type="checkbox" id="privacy" ${p.privacy_consent ? 'checked' : ''}><span>${t().privacy}</span></label>
       <div class="f" data-f="privacy_consent"><div class="msg"></div></div>
     </div>`;
-  app.querySelectorAll('.g-row.click').forEach(r => (r.onclick = () => { cur = +r.dataset.i; view = 'guest'; render(); }));
+  app.querySelectorAll('.g-row.click').forEach(r => (r.onclick = () => {
+    if (r.dataset.bill) { view = 'billing'; return render(); } // v117
+    cur = +r.dataset.i; view = 'guest'; render();
+  }));
   app.querySelectorAll('[data-privacy]').forEach(a => a.addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); openPrivacy(); }));
   setBar(`<button class="btn ghost" id="prev" aria-label="${t().back}">←</button><button class="btn" id="ok">${t().confirm}</button>`);
   $('#prev').onclick = () => { cur = S.guests.length - 1; view = 'guest'; render(); };
@@ -621,6 +750,13 @@ async function submitAll() {
     const { status, data } = await api('POST', '/api/checkin/guest/submit', {});
     if (status === 401) { errState = 'expired'; view = 'error'; return render(); }
     if (status === 409) { errState = 'closed'; view = 'error'; return render(); }
+    if (!data.ok && data.error === 'billing_invalid') {
+      // v117: dati aziendali incompleti → torna alla sezione fattura
+      billWants = true; view = 'billing'; render();
+      showErrors((data.field_errors || []).map(e => ({ field: 'b_' + e.field, code: e.code })), []);
+      toast(t().fixErrors);
+      return;
+    }
     if (!data.ok && data.error === 'validation_failed') {
       // Ricarica lo stato e porta al primo ospite con errori
       const fresh = await api('GET', '/api/checkin/session');
@@ -676,6 +812,7 @@ document.querySelectorAll('.lang button').forEach(b => b.addEventListener('click
     // conserva quanto digitato senza salvare
     const g = S.guests[cur]; Object.assign(g, collect(g));
   }
+  if (view === 'billing') billDraft = collectBilling(); // v117: conserva i dati aziendali digitati
   lang = b.dataset.l;
   try { localStorage.setItem('hz_lang', lang); } catch (_) {}
   render();
