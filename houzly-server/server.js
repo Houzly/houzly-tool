@@ -384,6 +384,80 @@ function validateCheckinGuest(g, ctx) {
   return { errors, warnings, age, isMinor, taxCodeVerified };
 }
 
+// ── v117: Check-in, fattura intestata a un'azienda (facoltativa) ──
+// L'ospite sceglie all'inizio del check-in se vuole la fattura intestata
+// a una società. Se sì, tutti i campi sono obbligatori tranne la PEC.
+// Il codice SDI è obbligatorio solo per le società italiane: le società
+// estere non hanno un codice SDI (la fattura va a XXXXXXX).
+// Salvato in checkin_sessions.billing = { type: 'guest'|'company', company, updated_at }
+const CHECKIN_BILLING_FIELDS = ['company_name', 'vat_country', 'vat_number', 'address_street',
+  'address_zip', 'address_city', 'address_province', 'sdi_code', 'pec'];
+
+function isValidItalianVat(p) {
+  if (!/^\d{11}$/.test(p)) return false;
+  let s = 0;
+  for (let i = 0; i < 10; i++) {
+    let n = Number(p[i]);
+    if (i % 2 === 1) { n *= 2; if (n > 9) n -= 9; }
+    s += n;
+  }
+  return (10 - (s % 10)) % 10 === Number(p[10]);
+}
+
+// Indirizzo PEC plausibile: una sola chiocciola, testo prima, dominio con punto dopo
+function looksLikeMailbox(v) {
+  const parts = String(v || '').split(String.fromCharCode(64));
+  return parts.length === 2 && parts[0].length > 0 && !/\s/.test(parts[0]) && /^[^\s]+\.[^\s]+$/.test(parts[1]);
+}
+
+function normalizeBillingInput(data) {
+  const out = {};
+  for (const k of CHECKIN_BILLING_FIELDS) {
+    let v = data ? data[k] : null;
+    if (v === null || v === undefined) { out[k] = null; continue; }
+    v = String(v).replace(/\s+/g, ' ').trim();
+    if (v === '') { out[k] = null; continue; }
+    if (['vat_country', 'address_province', 'sdi_code', 'address_zip'].includes(k)) v = v.toUpperCase();
+    if (k === 'vat_number') v = v.toUpperCase().replace(/[\s.\-]/g, '').replace(/^[A-Z]{2}(?=\d)/, '');
+    if (k === 'pec') v = v.toLowerCase();
+    out[k] = v;
+  }
+  if (!out.vat_country) out.vat_country = 'IT';
+  return out;
+}
+
+// Ritorna [{ field, code }]
+function validateBilling(c) {
+  const errors = [];
+  const add = (field, code) => errors.push({ field, code });
+  const empty = f => !c[f];
+  const it = c.vat_country === 'IT';
+  ['company_name', 'vat_country', 'vat_number', 'address_street', 'address_zip', 'address_city'].forEach(f => { if (empty(f)) add(f, 'required'); });
+  if (!empty('company_name') && c.company_name.length > 120) add('company_name', 'invalid_format');
+  if (!empty('vat_country') && !/^[A-Z]{2}$/.test(c.vat_country)) add('vat_country', 'invalid_country');
+  if (!empty('vat_number')) {
+    if (it && !isValidItalianVat(c.vat_number)) add('vat_number', 'invalid_vat');
+    if (!it && !/^[A-Z0-9]{4,15}$/.test(c.vat_number)) add('vat_number', 'invalid_vat');
+  }
+  if (it) {
+    if (empty('address_province')) add('address_province', 'required');
+    else if (!/^[A-Z]{2}$/.test(c.address_province)) add('address_province', 'invalid_province');
+    if (!empty('address_zip') && !/^\d{5}$/.test(c.address_zip)) add('address_zip', 'invalid_zip');
+    if (empty('sdi_code')) add('sdi_code', 'required');
+    else if (!/^[A-Z0-9]{7}$/.test(c.sdi_code)) add('sdi_code', 'invalid_sdi');
+  } else if (!empty('address_zip') && !/^[A-Z0-9 \-]{2,12}$/.test(c.address_zip)) {
+    add('address_zip', 'invalid_zip');
+  }
+  if (!empty('pec') && !looksLikeMailbox(c.pec)) add('pec', 'invalid_email');
+  return errors;
+}
+
+// Vista per il frontend: senza campi interni
+function publicBillingView(billing) {
+  if (!billing) return null;
+  return { type: billing.type, company: billing.type === 'company' ? (billing.company || null) : null, updated_at: billing.updated_at || null };
+}
+
 // Stati in cui l'ospite può ancora modificare i dati
 const CHECKIN_EDITABLE_STATUSES = ['pending', 'partial', 'complete', 'manual_required'];
 
@@ -3724,6 +3798,7 @@ app.get('/api/checkin/session', requireGuestAuth, async (req, res) => {
       editable: CHECKIN_EDITABLE_STATUSES.includes(s.status),
       document_types: CHECKIN_DOCUMENT_TYPES,
       guests: s.guests.map(g => publicGuestView(g, s)),
+      billing: publicBillingView(s.billing), // v117
     },
   });
 });
@@ -3813,6 +3888,11 @@ app.post('/api/checkin/guest/submit', requireGuestAuth, async (req, res) => {
     const results = targets.map(g => ({
       g, v: validateCheckinGuest(g, { isPrimary: g.slot === 1, arrival: s.booking?.arrival, full: true }),
     }));
+    // v117: fattura intestata a un'azienda richiesta ma con dati incompleti
+    if (s.billing && s.billing.type === 'company') {
+      const be = validateBilling(s.billing.company || {});
+      if (be.length) return res.status(400).json({ ok: false, error: 'billing_invalid', field_errors: be });
+    }
     const failed = results.filter(r => r.v.errors.length > 0);
     if (failed.length > 0) {
       return res.status(400).json({
@@ -3841,6 +3921,39 @@ app.post('/api/checkin/guest/submit', requireGuestAuth, async (req, res) => {
     res.json({ ok: true, status: updated.status, submitted: results.map(r => r.g.slot) });
   } catch (e) {
     console.error('[checkin/guest/submit]', e.message);
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+// POST /api/checkin/billing  (v117)
+// Body: { token, wants_company: true|false, data?: { company_name, vat_country, vat_number,
+//         address_street, address_zip, address_city, address_province, sdi_code, pec } }
+// wants_company=false: fattura all'ospite principale (dati del check-in).
+// wants_company=true : tutti i campi obbligatori tranne la PEC (SDI solo per società italiane);
+//                      con un errore non salva nulla e risponde 400 con field_errors.
+app.post('/api/checkin/billing', requireGuestAuth, async (req, res) => {
+  try {
+    const s = req.checkinSession;
+    if (!CHECKIN_EDITABLE_STATUSES.includes(s.status)) {
+      return res.status(409).json({ ok: false, error: 'session_not_editable', status: s.status });
+    }
+    const { wants_company, data } = req.body || {};
+    const now = new Date().toISOString();
+    let billing;
+    if (wants_company === true) {
+      const company = normalizeBillingInput(data || {});
+      if (company.vat_country !== 'IT') company.sdi_code = null;
+      const errors = validateBilling(company);
+      if (errors.length) return res.status(400).json({ ok: false, error: 'validation_failed', field_errors: errors });
+      billing = { type: 'company', company, updated_at: now };
+    } else {
+      billing = { type: 'guest', company: null, updated_at: now };
+    }
+    const col = await getCollection('checkin_sessions');
+    await col.updateOne({ _id: s._id }, { $set: { billing, updated_at: now } });
+    res.json({ ok: true, billing: publicBillingView(billing) });
+  } catch (e) {
+    console.error('[checkin/billing]', e.message);
     res.status(500).json({ ok: false, error: e.message });
   }
 });
@@ -3884,6 +3997,7 @@ async function sendCheckinCompletedNotice(session, isUpdate) {
         ${row('Ospite principale', esc(b.primary_guest_name || ''))}
         ${row('Ospiti registrati', `${guests.length}${minors ? ` (di cui ${minors} minor${minors === 1 ? 'e' : 'i'})` : ''}`)}
         ${row('Canale', esc(b.channel_name || '—'))}
+        ${session.billing && session.billing.type === 'company' && session.billing.company ? row('Fattura a', esc(session.billing.company.company_name + ' · P.IVA ' + session.billing.company.vat_number)) : ''}
         ${row('Prenotazione', esc(session.smoobu_booking_id))}
       </table>
       ${notes.length ? `<div style="margin-top:14px;background:#fff7e6;color:#8a5a00;border-radius:8px;padding:10px 12px;font-size:13px">${notes.map(esc).join('<br>')}</div>` : ''}
@@ -4063,7 +4177,7 @@ app.get('/api/checkin/billing-data', requireAdminAuth, async (req, res) => {
         smoobu_booking_id: 1, 'property.name': 1, 'property.smoobu_id': 1,
         'booking.arrival': 1, 'booking.departure': 1, 'booking.reference_id': 1,
         'booking.primary_guest_name': 1, 'booking.primary_guest_email': 1,
-        guests: 1,
+        guests: 1, billing: 1,
       } }
     ).limit(2000).toArray();
     const items = docs.map(d => {
@@ -4077,6 +4191,7 @@ app.get('/api/checkin/billing-data', requireAdminAuth, async (req, res) => {
         .filter(a => a != null && a >= 0);
       return {
         guest_ages: guestAges,
+        billing: publicBillingView(d.billing), // v117: fattura intestata a un'azienda
         n_guests: (d.guests || []).length,
         smoobu_booking_id: d.smoobu_booking_id,
         reference_id: d.booking?.reference_id || null,
