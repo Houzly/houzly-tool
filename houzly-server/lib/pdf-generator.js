@@ -1,738 +1,1523 @@
 /**
- * Generatore PDF del contratto di mandato Houzly.
+ * Contratti — router Express.
  *
- * Due funzioni pubbliche:
- *   risolviTemplate(template, caso) → snapshot con i placeholder sostituiti.
- *                                     Questo è ciò che va salvato in DB alla firma.
- *   generaPdf(snapshot, caso, opts) → { buffer, sha256 }
+ * Due router separati, montati diversamente in server.js:
+ *   createContractsAdminRouter   → /api/contracts, dietro requireAdminAuth
+ *   createContractsPublicRouter  → /api/sign, senza auth (protetto dal token)
  *
- * La generazione è deterministica a parità di input, tranne che per la data di
- * creazione nei metadati PDF: per questo l'hash si calcola sul buffer finale e
- * si salva una volta sola, alla firma.
+ * Le dipendenze arrivano dall'esterno (stesso schema di createOnboardingRouter)
+ * per non duplicare client R2, Resend e validatori già istanziati in server.js.
  */
 
-const fs = require('fs');
-const path = require('path');
-const crypto = require('crypto');
-const PdfPrinter = require('pdfmake');
-const { FIRMA_MANDATARIA } = require('../assets/firma-mandataria');
-const { LOGO_HEADER, LOGO_COPERTINA } = require('../assets/logo-houzly');
+const express = require('express');
+const { getTemplate, VERSIONE_ATTIVA } = require('../templates');
+const { risolviTemplate, generaPdf, nomeMandante, clausolePratica, dataIt } = require('./pdf-generator');
+const store = require('./contracts-store');
+const {
+  applicaWriteBack, campiFiscaliMancanti, anteprimaEliminazione, eliminaScritture,
+  anteprimaPulizia, applicaPulizia, datiRinnovo,
+} = require('./contracts-writeback');
 
-const INDIGO = '#170046';
-const ORO = '#C8A55B';
-const GRIGIO = '#666666';
+/** Sede di Houzly: luogo di conclusione di ogni contratto. */
+const LUOGO_FIRMA_STANDARD = 'Terranuova Bracciolini';
+
+/** Giorni di validità del link di firma. */
+const GIORNI_VALIDITA = 30;
+
+/** Tetto per singolo allegato (byte decodificati). */
+const MAX_ALLEGATO_BYTE = 8 * 1024 * 1024;
+
+// 'documento' resta ammesso per le pratiche aperte prima della v1.8, che
+// avevano un unico caricamento invece di fronte e retro.
+const TIPI_ALLEGATO = [
+  'visura', 'planimetria', 'conformita',
+  'documento', 'documento_fronte', 'documento_retro', 'altro',
+];
 
 /**
- * I font arrivano dal pacchetto npm @fontsource/roboto, non da node_modules/pdfmake:
- * pdfmake 0.2.x non distribuisce i .ttf per l'uso server-side e la loro posizione
- * cambia fra le versioni. Con @fontsource sono una dipendenza dichiarata, quindi
- * non serve committare file binari nel repo. pdfkit legge i .woff senza problemi.
- * Roboto è Apache 2.0 → uso commerciale libero.
+ * Allegati senza i quali non si firma.
+ * documento fronte/retro → identifica il firmatario, con scadenza e rilascio
+ *                          leggibili sul retro
+ * visura                 → verifica titolarità e dati catastali dichiarati
  */
-const FONT_DIR = path.join(
-  path.dirname(require.resolve('@fontsource/roboto/package.json')),
-  'files'
-);
+const ALLEGATI_OBBLIGATORI = ['documento_fronte', 'documento_retro', 'visura'];
 
-const FONT_FILES = {
-  normal: 'roboto-latin-400-normal.woff',
-  bold: 'roboto-latin-500-normal.woff',
-  italics: 'roboto-latin-400-italic.woff',
-  bolditalics: 'roboto-latin-500-italic.woff',
+/* ── Documenti d'identità: uno per ogni titolare ───────────────────────
+ *
+ * Non basta il documento di chi firma. Chi firma dichiara di agire anche
+ * in nome degli altri comproprietari (premessa a-bis), e quella
+ * dichiarazione va verificata: senza il documento di ciascuno non si sa
+ * se le persone indicate in visura sono davvero quelle dichiarate, né si
+ * possono controllare i codici fiscali che finiscono in CU e DAC7.
+ *
+ * Il soggetto è `mandante` oppure `cp<indice>` (cp0, cp1, …) secondo la
+ * posizione nell'array `comproprietari`. Un allegato senza `soggetto` è
+ * del mandante: è così che restano validi gli allegati delle pratiche
+ * caricate prima di questa modifica.
+ */
+const SOGGETTO_MANDANTE = 'mandante';
+
+function etichettaSoggetto(soggetto, caso) {
+  if (soggetto === SOGGETTO_MANDANTE) {
+    const m = caso.mandante || {};
+    const nome = m.tipoSoggetto === 'azienda'
+      ? [m.legaleRapp, m.ragioneSociale && `(${m.ragioneSociale})`].filter(Boolean).join(' ')
+      : [m.nome, m.cognome].filter(Boolean).join(' ');
+    return nome || 'Firmatario';
+  }
+  const i = Number(String(soggetto).slice(2));
+  const c = (caso.comproprietari || [])[i] || {};
+  return [c.nome, c.cognome].filter(Boolean).join(' ') || `Comproprietario ${i + 1}`;
+}
+
+/** Elenco dei documenti d'identità attesi, uno per titolare. */
+function documentiRichiesti(caso) {
+  const elenco = [{
+    soggetto: SOGGETTO_MANDANTE,
+    etichetta: etichettaSoggetto(SOGGETTO_MANDANTE, caso),
+    tipi: ['documento_fronte', 'documento_retro'],
+  }];
+  (caso.comproprietari || []).forEach((c, i) => {
+    // Una riga appena aggiunta e ancora vuota non richiede niente: il
+    // documento si chiede quando c'è una persona a cui attribuirlo.
+    if (!c || (!c.nome && !c.cognome)) return;
+    const soggetto = `cp${i}`;
+    elenco.push({
+      soggetto,
+      etichetta: etichettaSoggetto(soggetto, caso),
+      tipi: ['documento_fronte', 'documento_retro'],
+    });
+  });
+  return elenco;
+}
+
+/** Soggetto di un allegato, con il ripiego per le pratiche di prima. */
+function soggettoAllegato(a) {
+  return a && a.soggetto ? a.soggetto : SOGGETTO_MANDANTE;
+}
+
+const chiave = (v) => String(v || '').replace(/\s+/g, ' ').trim().toUpperCase();
+
+/**
+ * Il documento caricato è davvero di chi occupa oggi quella posizione?
+ *
+ * `cp0`, `cp1` … sono posizioni nell'elenco, e l'elenco si può riordinare:
+ * se il proprietario rimuove il primo comproprietario, il secondo scala al
+ * suo posto e si ritroverebbe il documento di un altro. Al caricamento si
+ * registra quindi anche a chi apparteneva — codice fiscale se c'è, altrimenti
+ * nome e cognome — e qui si verifica che corrisponda ancora. Se non
+ * corrisponde il documento non vale e va chiesto di nuovo: meglio una
+ * richiesta in più che un'identità sbagliata agli atti.
+ */
+function combaciaSoggetto(allegato, persona) {
+  if (!allegato.soggettoCf && !allegato.soggettoNome) return true; // caricato prima di questo controllo
+  if (allegato.soggettoCf && chiave(persona.cf)) {
+    return chiave(allegato.soggettoCf) === chiave(persona.cf);
+  }
+  if (allegato.soggettoNome) {
+    return chiave(allegato.soggettoNome) === chiave(`${persona.nome || ''} ${persona.cognome || ''}`);
+  }
+  return true;
+}
+
+/** La persona che occupa una posizione: `mandante` oppure `cp<indice>`. */
+function personaDelSoggetto(soggetto, caso) {
+  if (soggetto === SOGGETTO_MANDANTE) return caso.mandante || {};
+  return (caso.comproprietari || [])[Number(String(soggetto).slice(2))] || {};
+}
+
+/**
+ * Allegati che mancano per poter firmare: i documenti di ciascun titolare
+ * più la visura, che è una sola per immobile e non appartiene a nessuno.
+ */
+function allegatiMancanti(caso) {
+  const allegati = caso.allegati || [];
+  // 'documento' singolo delle pratiche pre-v1.8 vale come fronte e retro.
+  const vecchioUnico = allegati.some(
+    (a) => a.tipo === 'documento' && soggettoAllegato(a) === SOGGETTO_MANDANTE
+  );
+  const mancanti = [];
+
+  for (const d of documentiRichiesti(caso)) {
+    const persona = personaDelSoggetto(d.soggetto, caso);
+    for (const tipo of d.tipi) {
+      const trovato = allegati.some(
+        (a) => a.tipo === tipo && soggettoAllegato(a) === d.soggetto && combaciaSoggetto(a, persona)
+      );
+      if (trovato) continue;
+      if (vecchioUnico && d.soggetto === SOGGETTO_MANDANTE) continue;
+      mancanti.push({ soggetto: d.soggetto, etichetta: d.etichetta, tipo });
+    }
+  }
+  // Nel rinnovo la visura l'abbiamo già dal contratto precedente e l'immobile
+  // è lo stesso: si chiede di nuovo solo il documento d'identità, che può
+  // essere scaduto e identifica chi firma oggi.
+  if (!caso.rinnovo && !(caso.allegati || []).some((a) => a.tipo === 'visura')) {
+    mancanti.push({ soggetto: null, etichetta: 'Immobile', tipo: 'visura' });
+  }
+  return mancanti;
+}
+
+/**
+ * Campi anagrafici, separati e non accorpati.
+ * È l'anagrafica che li vuole così — DAC7, CU e il 770 leggono `nome` e
+ * `cognome` distinti, `via`/`cap`/`comune`/`provincia` distinti — e spezzare
+ * a posteriori una stringa unica funziona quasi sempre, che in un file
+ * destinato all'Agenzia delle Entrate non basta.
+ */
+const CAMPI_COMPROPRIETARIO = [
+  'nome', 'cognome', 'sesso', 'dataNascita', 'comuneNascita', 'provNascita',
+  'cf', 'via', 'cap', 'comune', 'provincia', 'email', 'iban', 'quota',
+];
+
+const CAMPI_MANDANTE = [
+  // persona fisica
+  'nome', 'cognome', 'sesso', 'dataNascita', 'comuneNascita', 'provNascita', 'cf',
+  // azienda
+  'ragioneSociale', 'piva', 'legaleRapp', 'sdi',
+  // comuni
+  'via', 'cap', 'comune', 'provincia', 'email', 'pec', 'telefono', 'iban', 'quota',
+  // deciso da Houzly alla creazione, non dal proprietario
+  'tipoSoggetto',
+];
+
+const CAMPI_IMMOBILE = [
+  'nome', 'tipoVia', 'viaNome', 'civico', 'scala', 'interno', 'piano',
+  'cap', 'comune', 'provincia',
+  'catComune', 'catFoglio', 'catPart', 'catSub', 'catCat', 'cin',
+];
+
+/** Condizioni economiche e clausole variabili: le fissa Houzly alla creazione. */
+const CAMPI_CONDIZIONI = [
+  'commissione', 'compensoPerc', 'regimeIva', 'regimeIvaCodice', 'ritenuta',
+  'durata', 'durataAnni', 'preavvisoRecesso', 'sogliaSpesa', 'pattuizioni',
+  'verde', 'piscina', 'scadenzaFissa', 'articoliAggiuntivi',
+];
+
+/** Massimo di articoli aggiuntivi per contratto, e lunghezze ammesse. */
+const MAX_ARTICOLI = 12;
+
+/**
+ * Articoli aggiuntivi dell'art. 20: titolo, testo e se vanno approvati con la
+ * seconda firma. Si tengono solo quelli con un testo; il resto è rumore.
+ */
+function normalizzaArticoli(lista) {
+  if (!Array.isArray(lista)) return [];
+  return lista
+    .map((a) => ({
+      titolo: String((a && a.titolo) || '').trim().slice(0, 150),
+      testo: String((a && a.testo) || '').trim().slice(0, 4000),
+      vessatoria: !!(a && a.vessatoria),
+    }))
+    .filter((a) => a.testo)
+    .slice(0, MAX_ARTICOLI);
+}
+
+/** Data di scadenza fissa: solo AAAA-MM-GG valida, altrimenti nessuna. */
+function normalizzaScadenza(v) {
+  const s = String(v || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return null;
+  const d = new Date(s + 'T00:00:00Z');
+  return Number.isNaN(d.getTime()) ? null : s;
+}
+
+/** Il tipo soggetto arriva dal backoffice: il proprietario non lo cambia. */
+const CAMPI_MANDANTE_CLIENTE = CAMPI_MANDANTE.filter((c) => c !== 'tipoSoggetto');
+
+const PAROLE_PERC = {
+  10: 'dieci', 12: 'dodici', 15: 'quindici', 16: 'sedici', 18: 'diciotto', 20: 'venti',
+  22: 'ventidue', 24: 'ventiquattro', 25: 'venticinque', 26: 'ventisei', 28: 'ventotto',
+  30: 'trenta', 32: 'trentadue', 33: 'trentatré', 35: 'trentacinque', 38: 'trentotto',
+  40: 'quaranta',
+};
+const PAROLE_ANNI = { 1: 'uno', 2: 'due', 3: 'tre', 4: 'quattro', 5: 'cinque' };
+
+/**
+ * Dalle scelte numeriche del backoffice ricava le formule che il contratto
+ * stampa. La percentuale resta anche come numero, perché è quella che il
+ * write-back porta in `houzly_perc`.
+ */
+function normalizzaCondizioni(c = {}, template) {
+  const d = template.defaults;
+  const perc = c.compensoPerc != null && c.compensoPerc !== '' ? +c.compensoPerc : null;
+  const anni = c.durataAnni != null && c.durataAnni !== '' ? +c.durataAnni : 1;
+  const ivaEsclusa = c.regimeIvaCodice === 'esclusa';
+  const mesi = c.preavvisoRecesso != null && c.preavvisoRecesso !== ''
+    ? +c.preavvisoRecesso : 6;
+  const soglia = c.sogliaSpesa != null && c.sogliaSpesa !== '' ? +c.sogliaSpesa : 50;
+
+  const inLettere = (n, tabella) => (tabella[n] ? ` (${tabella[n]})` : '');
+
+  return {
+    compensoPerc: perc,
+    commissione: perc != null
+      ? `${perc}%${PAROLE_PERC[perc] ? ` (${PAROLE_PERC[perc]} per cento)` : ''}`
+      : (c.commissione || d.commissione),
+    regimeIvaCodice: ivaEsclusa ? 'esclusa' : 'inclusa',
+    regimeIva: ivaEsclusa ? 'oltre IVA di legge (22%)' : 'IVA inclusa',
+    ritenuta: c.ritenuta !== undefined ? !!c.ritenuta : true,
+    durataAnni: anni,
+    durata: anni === 1 ? '1 (uno) anno' : `${anni}${inLettere(anni, PAROLE_ANNI)} anni`,
+    preavvisoRecesso: `${mesi}${inLettere(mesi, { 1:'uno',2:'due',3:'tre',4:'quattro',5:'cinque',6:'sei',9:'nove',12:'dodici' })} mesi`,
+    sogliaSpesa: `€ ${soglia.toFixed(2).replace('.', ',')}`,
+    pattuizioni: String(c.pattuizioni || '').trim().slice(0, 4000),
+    verde: !!c.verde,
+    piscina: !!c.piscina,
+    // Con una data fissa l'art. 4.1 dice "sino al …, senza rinnovo tacito"
+    // e la durata in anni non compare nel testo.
+    scadenzaFissa: normalizzaScadenza(c.scadenzaFissa),
+    articoliAggiuntivi: normalizzaArticoli(c.articoliAggiuntivi),
+  };
+}
+
+/** Copia solo i campi previsti: il client non decide cosa finisce in DB. */
+function filtra(oggetto, campiAmmessi) {
+  const out = {};
+  if (!oggetto || typeof oggetto !== 'object') return out;
+  for (const k of campiAmmessi) {
+    if (oggetto[k] !== undefined) out[k] = typeof oggetto[k] === 'string' ? oggetto[k].trim() : oggetto[k];
+  }
+  return out;
+}
+
+/** Vista pubblica della pratica: mai token, hash o dati interni. */
+function vistaPubblica(caso) {
+  return {
+    riferimento: caso.riferimento,
+    stato: caso.stato,
+    nomeStruttura: caso.nomeStruttura || null,
+    mandante: caso.mandante || {},
+    immobile: caso.immobile || {},
+    comproprietari: caso.comproprietari || [],
+    pagamento: caso.pagamento || { modalita: 'unico' },
+    allegatiObbligatori: ALLEGATI_OBBLIGATORI,
+    documentiRichiesti: documentiRichiesti(caso),
+    allegatiMancanti: allegatiMancanti(caso),
+    allegati: (caso.allegati || []).map((a) => ({
+      tipo: a.tipo,
+      soggetto: soggettoAllegato(a),
+      // `valido: false` = caricato per una posizione che ora è di un'altra
+      // persona. Il modulo lo mostra come da rifare, non come fatto.
+      valido: combaciaSoggetto(a, personaDelSoggetto(soggettoAllegato(a), caso)),
+      nomeFile: a.nomeFile,
+      uploadedAt: a.uploadedAt,
+    })),
+    clausole1341: caso.clausole1341 || {},
+    clausoleRichieste: elencoClausole(caso),
+    // Al proprietario si mostra solo ciò che lo riguarda: non il regime IVA
+    // né il flag ritenuta, che sono scelte fiscali già risolte nel testo.
+    condizioni: {
+      commissione: caso.condizioni?.commissione,
+      durata: caso.condizioni?.scadenzaFissa
+        ? `fino al ${dataIt(caso.condizioni.scadenzaFissa)}, senza rinnovo tacito`
+        : caso.condizioni?.durata,
+      verde: !!caso.condizioni?.verde,
+      piscina: !!caso.condizioni?.piscina,
+    },
+    // Il modulo di firma lo usa per dire che è un rinnovo, che i dati sono
+    // già compilati e che la visura non serve.
+    rinnovo: caso.rinnovo ? { data: caso.rinnovo.data || null } : null,
+    tipoSoggetto: caso.mandante?.tipoSoggetto || 'persona_fisica',
+    firmato: caso.stato === 'firmata',
+    scadenzaAt: caso.scadenzaAt,
+  };
+}
+
+/** Stessa lista che finisce nel PDF: la calcola il generatore, per entrambi. */
+function elencoClausole(caso) {
+  const t = getTemplate(caso.templateVersione || VERSIONE_ATTIVA);
+  return clausolePratica(t, caso).map((c) => ({ key: c.key, label: c.label }));
+}
+
+/**
+ * Sul contratto rinnovato, se era una pratica digitale, si annota chi l'ha
+ * sostituito: la pagina Contratti lo mostra e non propone un secondo rinnovo.
+ * La pratica vecchia resta "firmata": è un documento sottoscritto e quello
+ * stato non cambia; si aggiunge solo il riferimento.
+ */
+async function segnaPraticaRinnovata(getDb, caso) {
+  const vecchia = caso.rinnovo && caso.rinnovo.praticaRif;
+  if (!vecchia || vecchia === caso.riferimento) return;
+  const col = await store.cases(getDb);
+  await col.updateOne(
+    { riferimento: vecchia },
+    {
+      $set: { rinnovataDa: caso.riferimento, rinnovataIl: new Date().toISOString() },
+      $push: { audit: store.eventoAudit(`Contratto rinnovato dalla pratica ${caso.riferimento}`, null) },
+    }
+  );
+}
+
+/* ══════════════════════════════════════════════════════════════════ *
+ * ROUTER ADMIN — /api/contracts
+ * ══════════════════════════════════════════════════════════════════ */
+
+function createContractsAdminRouter(deps) {
+  const { getDb, resend, r2GetSignedUrl, r2Delete, APP_BASE_URL } = deps;
+  const router = express.Router();
+
+  // POST /api/contracts — crea la pratica e invia l'invito
+  router.post('/', async (req, res) => {
+    try {
+      const {
+        email, nomeStruttura, ownerId, propertyId,
+        condizioni, mandante, immobile, comproprietari, inviaSubito, rinnovo,
+      } = req.body || {};
+      if (!email || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+        return res.status(400).json({ ok: false, error: 'email_non_valida' });
+      }
+
+      /* — rinnovo —
+       * Si parte dall'anagrafica: proprietario, immobile e comproprietari del
+       * contratto in vigore arrivano già compilati nel modulo di firma. Le
+       * condizioni invece sono quelle decise ora nel backoffice. */
+      let base = null;
+      if (rinnovo && rinnovo.contrattoId) {
+        base = await datiRinnovo(getDb, String(rinnovo.contrattoId), {
+          propertyId: propertyId || null,
+          tipoSoggetto: mandante && mandante.tipoSoggetto,
+        });
+        if (!base) return res.status(404).json({ ok: false, error: 'contratto_da_rinnovare_non_trovato' });
+
+        // Un rinnovo alla volta per lo stesso contratto: due link aperti
+        // porterebbero a due firme che si sostituiscono a vicenda.
+        const aperta = await (await store.cases(getDb)).findOne({
+          'rinnovo.contrattoId': base.rinnovo.contrattoId,
+          stato: { $in: ['bozza', 'inviata', 'in_compilazione'] },
+        }, { projection: { riferimento: 1 } });
+        if (aperta) {
+          return res.status(409).json({ ok: false, error: 'rinnovo_gia_in_corso', riferimento: aperta.riferimento });
+        }
+        if (base.contratto.stato === 'rinnovato') {
+          return res.status(409).json({ ok: false, error: 'contratto_gia_rinnovato', da: base.contratto.rinnovato_da });
+        }
+      }
+
+      const template = getTemplate(VERSIONE_ATTIVA);
+      const { token, tokenHash } = store.generaToken();
+      const riferimento = await store.prossimoRiferimento(getDb);
+
+      const caso = {
+        riferimento,
+        stato: 'bozza',
+        email: String(email).trim().toLowerCase(),
+        nomeStruttura: nomeStruttura || (base && base.nomeStruttura) || null,
+        // Legame con l'anagrafica: è su questi id che scriverà il write-back
+        // alla firma. Vuoti per un cliente nuovo: i record si creano allora.
+        ownerId: (base && base.ownerId) || ownerId || null,
+        propertyId: (base && base.propertyId) || propertyId || null,
+        rinnovo: base ? base.rinnovo : null,
+        templateVersione: VERSIONE_ATTIVA,
+        tokenHash,
+        scadenzaAt: new Date(Date.now() + GIORNI_VALIDITA * 86400000).toISOString(),
+        condizioni: normalizzaCondizioni(condizioni, template),
+        // Nel rinnovo i dati dell'anagrafica fanno da base e quello che arriva
+        // dal backoffice (il tipo soggetto) ci va sopra.
+        mandante: filtra({ ...(base ? base.mandante : {}), ...(mandante || {}) }, CAMPI_MANDANTE),
+        immobile: filtra({ ...(base ? base.immobile : {}), ...(immobile || {}) }, CAMPI_IMMOBILE),
+        comproprietari: Array.isArray(comproprietari) && comproprietari.length
+          ? comproprietari.slice(0, 9).map((c) => filtra(c, CAMPI_COMPROPRIETARIO))
+          : (base ? base.comproprietari.slice(0, 9).map((c) => filtra(c, CAMPI_COMPROPRIETARIO)) : []),
+        pagamento: { modalita: 'unico' },
+        allegati: [],
+        clausole1341: {},
+        firme: {},
+        pdfFinale: null,
+        templateSnapshot: null,
+        audit: [store.eventoAudit(
+          base
+            ? `Pratica di rinnovo creata dal backoffice (contratto ${base.rinnovo.praticaRif || 'del ' + (dataIt(base.rinnovo.data) || '?')})`
+            : 'Pratica creata dal backoffice',
+          null
+        )],
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+
+      const col = await store.cases(getDb);
+      await col.insertOne(caso);
+
+      const link = `${APP_BASE_URL}/firma.html?t=${token}`;
+      let inviata = false;
+
+      if (inviaSubito !== false) {
+        const esito = await inviaInvito({ resend, email: caso.email, link, caso, baseUrl: APP_BASE_URL });
+        if (esito.success) {
+          inviata = true;
+          await col.updateOne(
+            { riferimento },
+            {
+              $set: { stato: 'inviata', updatedAt: new Date().toISOString() },
+              $push: { audit: store.eventoAudit(`Invito inviato a ${caso.email}`, null) },
+            }
+          );
+        } else {
+          await store.pushAudit(getDb, { riferimento },
+            store.eventoAudit(`Invio invito FALLITO: ${esito.error}`, null));
+        }
+      }
+
+      // Il token in chiaro esce da qui una volta sola: non è più recuperabile
+      // dal database. Se l'email non parte, si usa questo link o si rigenera.
+      res.json({ ok: true, riferimento, link, emailInviata: inviata, stato: inviata ? 'inviata' : 'bozza' });
+    } catch (e) {
+      console.error('[contracts/create]', e);
+      res.status(500).json({ ok: false, error: e.message });
+    }
+  });
+
+  // GET /api/contracts/anagrafiche — elenco ridotto per le tendine
+  //
+  // Non si usa /api/db: quello restituisce l'intero documento di stato, che
+  // pesa, e qui servono solo nome e id. Su Render la banda è una risorsa
+  // contata, quindi passa solo ciò che serve a riempire due select.
+  router.get('/anagrafiche', async (req, res) => {
+    try {
+      const db = await getDb();
+      const stato = await db.collection('db').findOne(
+        { _id: 'main' },
+        { projection: { proprietari: 1, proprieta: 1, contratti: 1 } }
+      );
+      if (!stato) return res.json({ ok: true, proprietari: [], proprieta: [], contratti: [] });
+
+      const proprietari = (stato.proprietari || []).map((o) => ({
+        id: o.id,
+        tipo: o.tipo || 'persona_fisica',
+        etichetta: o.tipo === 'azienda'
+          ? (o.ragione_sociale || '(senza ragione sociale)')
+          : [o.cognome, o.nome].filter(Boolean).join(' ') || '(senza nome)',
+        email: o.email || '',
+        houzlyPerc: o.houzly_perc != null ? o.houzly_perc : null,
+        ivaEsclusa: !!o.fisc_iva22,
+        ritenuta: o.fisc_cedolare !== false,
+      })).sort((a, b) => a.etichetta.localeCompare(b.etichetta, 'it'));
+
+      const proprieta = (stato.proprieta || []).map((p) => ({
+        id: p.id,
+        nome: p.nome || '(senza nome)',
+        ownerId: p.proprietario_id || null,
+        indirizzo: p.indirizzo || '',
+      })).sort((a, b) => a.nome.localeCompare(b.nome, 'it'));
+
+      // Contratti, per il rinnovo: solo i campi che servono a riconoscerli e
+      // a ripartire dalle loro condizioni. Anche quelli cartacei, travasati
+      // dall'archivio: sono quelli che si rinnovano per primi.
+      const contratti = (stato.contratti || []).map((k) => ({
+        id: k.id,
+        ownerId: k.owner_id || null,
+        propIds: k.prop_ids || [],
+        perc: k.perc != null ? k.perc : null,
+        iva: k.iva || 'inclusa',
+        ritenuta: k.ritenuta !== false,
+        durata: k.durata || 1,
+        preavviso: k.preavviso || 6,
+        soglia: k.soglia != null ? k.soglia : 50,
+        extra: k.extra || '',
+        data: k.data || null,
+        praticaRif: k.pratica_rif || null,
+        stato: k.stato || '',
+        rinnovatoDa: k.rinnovato_da || null,
+        verde: !!k.verde,
+        piscina: !!k.piscina,
+        scadenzaFissa: k.scadenza_fissa || null,
+        articoliAggiuntivi: k.articoli_aggiuntivi || [],
+      }));
+
+      res.json({ ok: true, proprietari, proprieta, contratti });
+    } catch (e) {
+      console.error('[contracts/anagrafiche]', e);
+      res.status(500).json({ ok: false, error: e.message });
+    }
+  });
+
+  // GET /api/contracts — elenco
+  router.get('/', async (req, res) => {
+    try {
+      const col = await store.cases(getDb);
+      const filtro = {};
+      if (req.query.stato) filtro.stato = req.query.stato;
+      const lista = await col
+        .find(filtro, {
+          projection: { tokenHash: 0, templateSnapshot: 0, 'firme.contratto.dataUrl': 0, 'firme.clausole.dataUrl': 0 },
+        })
+        .sort({ createdAt: -1 })
+        .limit(Math.min(parseInt(req.query.limit || '100', 10), 500))
+        .toArray();
+      res.json({ ok: true, pratiche: lista });
+    } catch (e) {
+      res.status(500).json({ ok: false, error: e.message });
+    }
+  });
+
+  // GET /api/contracts/:riferimento — dettaglio
+  /* — pulizia dei residui —
+   *
+   * Registrate prima di /:riferimento: Express prende la prima rotta che
+   * combacia, e 'pulizia' su un solo segmento verrebbe scambiato per il
+   * riferimento di una pratica. */
+
+  /** Riferimenti delle pratiche che esistono ancora: tutto ciò che in
+   *  anagrafica ne cita uno diverso è un residuo. */
+  async function riferimentiVivi() {
+    const col = await store.cases(getDb);
+    const righe = await col.find({}, { projection: { riferimento: 1 } }).toArray();
+    return righe.map((r) => r.riferimento).filter(Boolean);
+  }
+
+  // GET /api/contracts/pulizia — cosa è rimasto appeso a pratiche sparite
+  router.get('/pulizia', async (req, res) => {
+    try {
+      res.json({ ok: true, anteprima: await anteprimaPulizia(getDb, await riferimentiVivi()) });
+    } catch (e) {
+      console.error('[contracts/pulizia]', e);
+      res.status(500).json({ ok: false, error: e.message });
+    }
+  });
+
+  // POST /api/contracts/pulizia — rimuove i residui scelti
+  router.post('/pulizia', async (req, res) => {
+    try {
+      const b = req.body || {};
+      if (b.conferma !== 'PULISCI') {
+        return res.status(400).json({ ok: false, error: 'conferma_mancante' });
+      }
+      const fatto = await applicaPulizia(getDb, await riferimentiVivi(), {
+        contratti: Array.isArray(b.contratti) ? b.contratti : [],
+        immobili: Array.isArray(b.immobili) ? b.immobili : [],
+        proprietari: Array.isArray(b.proprietari) ? b.proprietari : [],
+      });
+      console.log('[contracts/pulizia] ' + JSON.stringify(fatto));
+      res.json({ ok: true, ...fatto });
+    } catch (e) {
+      console.error('[contracts/pulizia]', e);
+      res.status(500).json({ ok: false, error: e.message });
+    }
+  });
+
+  router.get('/:riferimento', async (req, res) => {
+    try {
+      const col = await store.cases(getDb);
+      const caso = await col.findOne(
+        { riferimento: req.params.riferimento },
+        { projection: { tokenHash: 0 } }
+      );
+      if (!caso) return res.status(404).json({ ok: false, error: 'pratica_non_trovata' });
+      res.json({ ok: true, pratica: caso });
+    } catch (e) {
+      res.status(500).json({ ok: false, error: e.message });
+    }
+  });
+
+  // GET /api/contracts/:riferimento/allegati — elenco dei documenti raccolti
+  //
+  // Senza questa rotta i documenti d'identità sarebbero raggiungibili solo
+  // dall'email interna: se quella si perde, l'unica copia resta su R2 senza
+  // un modo per aprirla.
+  router.get('/:riferimento/allegati', async (req, res) => {
+    try {
+      const col = await store.cases(getDb);
+      const caso = await col.findOne({ riferimento: req.params.riferimento });
+      if (!caso) return res.status(404).json({ ok: false, error: 'pratica_non_trovata' });
+
+      const allegati = (caso.allegati || []).map((a, i) => ({
+        indice: i,
+        tipo: a.tipo,
+        nome: NOME_TIPO[a.tipo] || a.tipo,
+        soggetto: soggettoAllegato(a),
+        chi: a.soggettoNome || null,
+        valido: combaciaSoggetto(a, personaDelSoggetto(soggettoAllegato(a), caso)),
+        kb: Math.round((a.bytes || 0) / 1024),
+        caricatoIl: a.uploadedAt,
+      }));
+      res.json({ ok: true, riferimento: caso.riferimento, allegati });
+    } catch (e) {
+      res.status(500).json({ ok: false, error: e.message });
+    }
+  });
+
+  // GET /api/contracts/:riferimento/allegato/:indice — apre il documento
+  router.get('/:riferimento/allegato/:indice', async (req, res) => {
+    try {
+      const col = await store.cases(getDb);
+      const caso = await col.findOne({ riferimento: req.params.riferimento });
+      if (!caso) return res.status(404).json({ ok: false, error: 'pratica_non_trovata' });
+
+      const a = (caso.allegati || [])[Number(req.params.indice)];
+      if (!a || !a.r2Key) return res.status(404).json({ ok: false, error: 'allegato_non_trovato' });
+
+      const url = await r2GetSignedUrl(a.r2Key, 300);
+      res.redirect(url);
+    } catch (e) {
+      res.status(500).json({ ok: false, error: e.message });
+    }
+  });
+
+  // GET /api/contracts/:riferimento/eliminazione — cosa verrebbe cancellato
+  //
+  // Si mostra prima di chiedere conferma: "elimina il contratto" non dice se
+  // sparisce anche il proprietario, e una prova fatta su un proprietario
+  // vero non deve portarselo via.
+  router.get('/:riferimento/eliminazione', async (req, res) => {
+    try {
+      const col = await store.cases(getDb);
+      const caso = await col.findOne({ riferimento: req.params.riferimento });
+      if (!caso) return res.status(404).json({ ok: false, error: 'pratica_non_trovata' });
+      res.json({ ok: true, anteprima: await anteprimaEliminazione(getDb, caso) });
+    } catch (e) {
+      res.status(500).json({ ok: false, error: e.message });
+    }
+  });
+
+  // DELETE /api/contracts/:riferimento — elimina pratica, file e scritture
+  //
+  // Nasce per ripulire le prove, ma vale per qualsiasi pratica, quindi la
+  // conferma non è un sì: va rimandato indietro il riferimento esatto. Una
+  // pratica firmata è un documento sottoscritto, e questa è l'unica cosa che
+  // impedisce di cancellarla con un clic di troppo.
+  router.delete('/:riferimento', async (req, res) => {
+    try {
+      const col = await store.cases(getDb);
+      const caso = await col.findOne({ riferimento: req.params.riferimento });
+      if (!caso) return res.status(404).json({ ok: false, error: 'pratica_non_trovata' });
+
+      if ((req.body || {}).conferma !== caso.riferimento) {
+        return res.status(400).json({ ok: false, error: 'conferma_mancante' });
+      }
+
+      const scritture = await eliminaScritture(getDb, caso);
+
+      // Eliminando un rinnovo, la pratica che aveva sostituito torna quella in vigore.
+      if (caso.rinnovo && caso.rinnovo.praticaRif) {
+        await col.updateOne(
+          { riferimento: caso.rinnovo.praticaRif, rinnovataDa: caso.riferimento },
+          {
+            $unset: { rinnovataDa: '', rinnovataIl: '' },
+            $push: { audit: store.eventoAudit(`Rinnovo ${caso.riferimento} eliminato: contratto di nuovo in vigore`, null) },
+          }
+        );
+      }
+
+      // File su R2. Un fallimento qui non ferma l'eliminazione: resterebbe
+      // una pratica a metà, peggio di un file orfano nel bucket.
+      const chiavi = [
+        ...(caso.allegati || []).map((a) => a.r2Key),
+        caso.pdfFinale?.r2Key,
+      ].filter(Boolean);
+      let fileRimossi = 0;
+      if (typeof r2Delete === 'function') {
+        for (const k of chiavi) {
+          try { await r2Delete(k); fileRimossi += 1; } catch (e) {
+            console.error('[contracts/elimina] file non rimosso:', k, e.message);
+          }
+        }
+      }
+
+      await col.deleteOne({ _id: caso._id });
+
+      console.log(`[contracts/elimina] ${caso.riferimento} eliminata — ` +
+        `${fileRimossi}/${chiavi.length} file, scritture: ${JSON.stringify(scritture)}`);
+
+      res.json({
+        ok: true,
+        riferimento: caso.riferimento,
+        fileRimossi,
+        fileTotali: chiavi.length,
+        ...scritture,
+      });
+    } catch (e) {
+      console.error('[contracts/elimina]', e);
+      res.status(500).json({ ok: false, error: e.message });
+    }
+  });
+
+  // POST /api/contracts/:riferimento/write-back — riallinea le anagrafiche
+  //
+  // Il write-back gira alla firma, una volta sola. Serve poterlo rilanciare
+  // perché può essere fallito (Mongo non raggiungibile in quel momento) o
+  // essere girato quando ancora scriveva i comproprietari nel posto
+  // sbagliato. Rifare il contratto per rimediare non avrebbe senso: la firma
+  // è valida, è l'anagrafica che è rimasta indietro.
+  //
+  // Si può ripetere senza danni: il proprietario si riconosce dal codice
+  // fiscale, l'immobile dal CIN e la riga di contratto dal riferimento della
+  // pratica, quindi la seconda esecuzione aggiorna invece di duplicare.
+  // Niente viene cancellato: si scrivono solo i campi che hanno un valore.
+  router.post('/:riferimento/write-back', async (req, res) => {
+    try {
+      const col = await store.cases(getDb);
+      const caso = await col.findOne({ riferimento: req.params.riferimento });
+      if (!caso) return res.status(404).json({ ok: false, error: 'pratica_non_trovata' });
+      // Solo da una pratica firmata: i dati si alimentano quando il contratto
+      // è ufficiale, mai prima.
+      if (caso.stato !== 'firmata') {
+        return res.status(409).json({ ok: false, error: 'pratica_non_firmata', stato: caso.stato });
+      }
+
+      const esito = await applicaWriteBack(getDb, caso);
+      const mancanti = campiFiscaliMancanti(caso);
+      if (caso.rinnovo) await segnaPraticaRinnovata(getDb, caso);
+
+      /* Chi ha creato proprietario e immobile non si riscrive a ogni giro.
+       *
+       * Al secondo riallineamento quelle schede esistono già, quindi questa
+       * esecuzione riporta `ownerCreato: false` — ma a crearle era stata
+       * comunque questa pratica. Sovrascrivendo, l'eliminazione le
+       * crederebbe preesistenti e le lascerebbe in anagrafica. Una volta
+       * vero, resta vero. */
+      const prima = caso.writeBack || {};
+      const esitoUnito = {
+        ...esito,
+        ownerCreato: prima.ownerCreato || esito.ownerCreato,
+        propCreata: prima.propCreata || esito.propCreata,
+        copropsAggiunti: [
+          ...(prima.copropsAggiunti || []),
+          ...(esito.copropsAggiunti || []).filter(
+            (c) => !(prima.copropsAggiunti || []).some((p) => (p.cf || p.nome) === (c.cf || c.nome))
+          ),
+        ],
+      };
+
+      await col.updateOne(
+        { riferimento: caso.riferimento },
+        {
+          $set: { writeBack: { ...esitoUnito, eseguitoIl: new Date().toISOString(), rilanciato: true } },
+          $push: {
+            audit: store.eventoAudit(
+              `Anagrafiche riallineate a mano: ${esito.ownerCreato ? 'proprietario creato' : 'proprietario aggiornato'}, ` +
+              `${esito.propCreata ? 'immobile creato' : 'immobile aggiornato'}, ${esito.coprops} comproprietari`,
+              req
+            ),
+          },
+        }
+      );
+
+      console.log(`[contracts/write-back] ${caso.riferimento} → owner ${esito.ownerId}, prop ${esito.propertyId}`);
+      res.json({ ok: true, esito, campiFiscaliMancanti: mancanti });
+    } catch (e) {
+      console.error('[contracts/write-back]', e);
+      res.status(500).json({ ok: false, error: e.message });
+    }
+  });
+
+  // POST /api/contracts/:riferimento/rigenera-link — nuovo token, nuovo invito
+  router.post('/:riferimento/rigenera-link', async (req, res) => {
+    try {
+      const col = await store.cases(getDb);
+      const caso = await col.findOne({ riferimento: req.params.riferimento });
+      if (!caso) return res.status(404).json({ ok: false, error: 'pratica_non_trovata' });
+      if (caso.stato === 'firmata') return res.status(409).json({ ok: false, error: 'gia_firmata' });
+      if (caso.stato === 'annullata') return res.status(409).json({ ok: false, error: 'pratica_annullata' });
+
+      const { token, tokenHash } = store.generaToken();
+      const link = `${APP_BASE_URL}/firma.html?t=${token}`;
+      await col.updateOne(
+        { riferimento: caso.riferimento },
+        {
+          $set: {
+            tokenHash,
+            scadenzaAt: new Date(Date.now() + GIORNI_VALIDITA * 86400000).toISOString(),
+            stato: caso.stato === 'bozza' ? 'bozza' : 'inviata',
+            updatedAt: new Date().toISOString(),
+          },
+          $push: { audit: store.eventoAudit('Link rigenerato (token precedente invalidato)', null) },
+        }
+      );
+
+      const esito = await inviaInvito({ resend, email: caso.email, link, caso, baseUrl: APP_BASE_URL });
+      res.json({ ok: true, link, emailInviata: esito.success, erroreEmail: esito.error || null });
+    } catch (e) {
+      res.status(500).json({ ok: false, error: e.message });
+    }
+  });
+
+  // POST /api/contracts/:riferimento/annulla
+  router.post('/:riferimento/annulla', async (req, res) => {
+    try {
+      const col = await store.cases(getDb);
+      const caso = await col.findOne({ riferimento: req.params.riferimento });
+      if (!caso) return res.status(404).json({ ok: false, error: 'pratica_non_trovata' });
+      if (!store.puoTransire(caso.stato, 'annullata')) {
+        return res.status(409).json({ ok: false, error: `non_annullabile_da_stato_${caso.stato}` });
+      }
+      await col.updateOne(
+        { riferimento: caso.riferimento },
+        {
+          $unset: { tokenHash: '' },
+          $set: { stato: 'annullata', updatedAt: new Date().toISOString() },
+          $push: { audit: store.eventoAudit(`Pratica annullata${req.body?.motivo ? ': ' + req.body.motivo : ''}`, null) },
+        }
+      );
+      res.json({ ok: true });
+    } catch (e) {
+      res.status(500).json({ ok: false, error: e.message });
+    }
+  });
+
+  // GET /api/contracts/:riferimento/pdf — scarica il contratto firmato
+  router.get('/:riferimento/pdf', async (req, res) => {
+    try {
+      const col = await store.cases(getDb);
+      const caso = await col.findOne({ riferimento: req.params.riferimento });
+      if (!caso) return res.status(404).json({ ok: false, error: 'pratica_non_trovata' });
+      if (!caso.pdfFinale?.r2Key) return res.status(404).json({ ok: false, error: 'pdf_non_disponibile' });
+      const url = await r2GetSignedUrl(caso.pdfFinale.r2Key, 300);
+      res.redirect(url);
+    } catch (e) {
+      res.status(500).json({ ok: false, error: e.message });
+    }
+  });
+
+  // GET /api/contracts/:riferimento/anteprima — contratto allo stato attuale
+  //
+  // Serve a vedere dal backoffice cosa ha compilato il proprietario prima che
+  // firmi: il token del link non è recuperabile dal database, quindi senza
+  // questa route l'unico modo sarebbe chiedere il PDF a lui.
+  //
+  // Per una pratica già firmata rigenera dallo snapshot salvato, non dal
+  // template corrente: il documento deve restare quello che è stato firmato
+  // anche dopo un aggiornamento del contratto-tipo. Resta comunque una copia
+  // di cortesia — l'originale con valore è il PDF archiviato su R2, servito
+  // dalla route /pdf qui sopra.
+  router.get('/:riferimento/anteprima', async (req, res) => {
+    try {
+      const col = await store.cases(getDb);
+      const caso = await col.findOne({ riferimento: req.params.riferimento });
+      if (!caso) return res.status(404).json({ ok: false, error: 'pratica_non_trovata' });
+
+      const firmata = caso.stato === 'firmata';
+      const snapshot = firmata && caso.templateSnapshot
+        ? caso.templateSnapshot
+        : risolviTemplate(getTemplate(caso.templateVersione || VERSIONE_ATTIVA), caso);
+
+      const { buffer } = await generaPdf(snapshot, caso, { bozza: !firmata });
+
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader(
+        'Content-Disposition',
+        `inline; filename="${caso.riferimento}${firmata ? '' : '-bozza'}.pdf"`
+      );
+      res.send(buffer);
+    } catch (e) {
+      console.error('[contracts/anteprima]', e);
+      res.status(500).json({ ok: false, error: e.message });
+    }
+  });
+
+  return router;
+}
+
+/* ══════════════════════════════════════════════════════════════════ *
+ * ROUTER PUBBLICO — /api/sign
+ * ══════════════════════════════════════════════════════════════════ */
+
+function createContractsPublicRouter(deps) {
+  const { getDb, r2Upload, resend, validateTaxCode, r2GetSignedUrl } = deps;
+  const router = express.Router();
+
+  /** Carica la pratica dal token e blocca scadute, annullate, inesistenti. */
+  async function caricaCaso(req, res, next) {
+    try {
+      const token = req.params.token;
+      if (!token || token.length < 20) return res.status(404).json({ ok: false, error: 'link_non_valido' });
+      const caso = await store.trovaPerToken(getDb, token);
+      if (!caso) return res.status(404).json({ ok: false, error: 'link_non_valido' });
+      if (caso.stato === 'annullata') return res.status(410).json({ ok: false, error: 'pratica_annullata' });
+      if (store.scaduta(caso)) return res.status(410).json({ ok: false, error: 'link_scaduto' });
+      req.caso = caso;
+      next();
+    } catch (e) {
+      res.status(500).json({ ok: false, error: e.message });
+    }
+  }
+
+  // GET /api/sign/:token — stato e dati già salvati
+  router.get('/:token', caricaCaso, async (req, res) => {
+    const caso = req.caso;
+    if (caso.stato === 'inviata') {
+      const col = await store.cases(getDb);
+      await col.updateOne(
+        { _id: caso._id },
+        {
+          $set: { stato: 'in_compilazione', updatedAt: new Date().toISOString() },
+          $push: { audit: store.eventoAudit('Link aperto dal destinatario', req) },
+        }
+      );
+      caso.stato = 'in_compilazione';
+    } else {
+      await store.pushAudit(getDb, { _id: caso._id }, store.eventoAudit('Pagina riaperta', req));
+    }
+    res.json({ ok: true, pratica: vistaPubblica(caso) });
+  });
+
+  // PATCH /api/sign/:token — salvataggio progressivo
+  router.patch('/:token', caricaCaso, async (req, res) => {
+    try {
+      const caso = req.caso;
+      if (caso.stato === 'firmata') return res.status(409).json({ ok: false, error: 'gia_firmata' });
+
+      const set = { updatedAt: new Date().toISOString() };
+      const mandante = filtra(req.body?.mandante, CAMPI_MANDANTE_CLIENTE);
+      const immobile = filtra(req.body?.immobile, CAMPI_IMMOBILE);
+      for (const [k, v] of Object.entries(mandante)) set[`mandante.${k}`] = v;
+      for (const [k, v] of Object.entries(immobile)) set[`immobile.${k}`] = v;
+
+      // I comproprietari si salvano in blocco: sono un elenco, non campi sparsi.
+      if (Array.isArray(req.body?.comproprietari)) {
+        set.comproprietari = req.body.comproprietari
+          .slice(0, 9)
+          .map((c) => filtra(c, CAMPI_COMPROPRIETARIO))
+          .filter((c) => c.nome || c.cognome || c.cf);
+      }
+      if (req.body?.pagamento?.modalita === 'unico' || req.body?.pagamento?.modalita === 'suddiviso') {
+        set['pagamento.modalita'] = req.body.pagamento.modalita;
+      }
+
+      if (req.body?.clausole1341 && typeof req.body.clausole1341 === 'object') {
+        for (const c of elencoClausole(caso)) {
+          if (req.body.clausole1341[c.key] !== undefined) {
+            set[`clausole1341.${c.key}`] = req.body.clausole1341[c.key] === true;
+          }
+        }
+      }
+
+      const col = await store.cases(getDb);
+      await col.updateOne({ _id: caso._id }, { $set: set });
+
+      // Il codice fiscale si valida ma non si blocca: alcuni mandanti sono
+      // società con sola P.IVA, e un falso negativo non deve fermare la firma.
+      let cfValido = null;
+      if (mandante.cfPiva && validateTaxCode) {
+        cfValido = mandante.cfPiva.length === 16 ? validateTaxCode(mandante.cfPiva) : null;
+      }
+
+      res.json({ ok: true, salvato: Object.keys(set).length - 1, cfValido });
+    } catch (e) {
+      res.status(500).json({ ok: false, error: e.message });
+    }
+  });
+
+  // POST /api/sign/:token/allegato — upload documento (base64)
+  router.post('/:token/allegato', caricaCaso, async (req, res) => {
+    try {
+      const caso = req.caso;
+      if (caso.stato === 'firmata') return res.status(409).json({ ok: false, error: 'gia_firmata' });
+
+      const { tipo, nomeFile, contentType, dataBase64 } = req.body || {};
+      if (!TIPI_ALLEGATO.includes(tipo)) return res.status(400).json({ ok: false, error: 'tipo_non_valido' });
+      if (!dataBase64) return res.status(400).json({ ok: false, error: 'file_mancante' });
+
+      // Soggetto a cui appartiene il documento. Si accetta solo un indice che
+      // corrisponde davvero a un comproprietario della pratica: altrimenti si
+      // archivierebbero documenti intestati a nessuno.
+      let soggetto = String((req.body || {}).soggetto || SOGGETTO_MANDANTE);
+      if (soggetto !== SOGGETTO_MANDANTE) {
+        const i = Number(soggetto.replace(/^cp/, ''));
+        const n = (caso.comproprietari || []).length;
+        if (!/^cp\d+$/.test(soggetto) || !Number.isInteger(i) || i < 0 || i >= n) {
+          return res.status(400).json({ ok: false, error: 'soggetto_non_valido' });
+        }
+      }
+
+      const buffer = Buffer.from(String(dataBase64).replace(/^data:[^;]+;base64,/, ''), 'base64');
+      if (!buffer.length) return res.status(400).json({ ok: false, error: 'file_illeggibile' });
+      if (buffer.length > MAX_ALLEGATO_BYTE) {
+        return res.status(413).json({ ok: false, error: 'file_troppo_grande', maxMB: MAX_ALLEGATO_BYTE / 1048576 });
+      }
+
+      const estensione = (nomeFile || '').split('.').pop()?.toLowerCase().slice(0, 5) || 'bin';
+      const suffisso = soggetto === SOGGETTO_MANDANTE ? '' : `-${soggetto}`;
+      const key = `contratti/${caso.riferimento}/${tipo}${suffisso}-${Date.now()}.${estensione}`;
+      await r2Upload(key, buffer, contentType || 'application/octet-stream');
+
+      const col = await store.cases(getDb);
+
+      // Ricaricare lo stesso documento sostituisce il precedente. Senza questo
+      // una foto venuta male resterebbe in archivio accanto a quella buona, e
+      // mesi dopo non si saprebbe quale delle due vale.
+      if (tipo !== 'altro') {
+        await col.updateOne(
+          { _id: caso._id },
+          {
+            $pull: {
+              allegati: soggetto === SOGGETTO_MANDANTE
+                ? { tipo, soggetto: { $in: [null, SOGGETTO_MANDANTE] } }
+                : { tipo, soggetto },
+            },
+          }
+        );
+      }
+
+      await col.updateOne(
+        { _id: caso._id },
+        {
+          $push: {
+            allegati: {
+              tipo,
+              soggetto,
+              // A chi apparteneva al momento del caricamento: serve a
+              // `combaciaSoggetto()` se poi l'elenco cambia ordine.
+              soggettoCf: personaDelSoggetto(soggetto, caso).cf || null,
+              soggettoNome: etichettaSoggetto(soggetto, caso),
+              nomeFile: nomeFile || key.split('/').pop(),
+              r2Key: key,
+              bytes: buffer.length,
+              uploadedAt: new Date().toISOString(),
+            },
+            audit: store.eventoAudit(
+              `Allegato caricato: ${tipo} [${etichettaSoggetto(soggetto, caso)}] (${Math.round(buffer.length / 1024)} KB)`,
+              req
+            ),
+          },
+          $set: { updatedAt: new Date().toISOString() },
+        }
+      );
+
+      res.json({ ok: true, tipo, soggetto, bytes: buffer.length });
+    } catch (e) {
+      console.error('[sign/allegato]', e);
+      res.status(500).json({ ok: false, error: e.message });
+    }
+  });
+
+  // GET /api/sign/:token/anteprima — PDF con filigrana BOZZA
+  router.get('/:token/anteprima', caricaCaso, async (req, res) => {
+    try {
+      const caso = req.caso;
+      const template = getTemplate(caso.templateVersione || VERSIONE_ATTIVA);
+      const snapshot = risolviTemplate(template, caso);
+      const { buffer } = await generaPdf(snapshot, caso, { bozza: caso.stato !== 'firmata' });
+
+      await store.pushAudit(getDb, { _id: caso._id }, store.eventoAudit('Anteprima contratto generata', req));
+
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', 'inline; filename="contratto-anteprima.pdf"');
+      res.send(buffer);
+    } catch (e) {
+      console.error('[sign/anteprima]', e);
+      res.status(500).json({ ok: false, error: e.message });
+    }
+  });
+
+  // POST /api/sign/:token/firma — atto finale, irreversibile
+  router.post('/:token/firma', caricaCaso, async (req, res) => {
+    try {
+      const caso = req.caso;
+
+      // Idempotenza: un doppio tap sul telefono non deve produrre due PDF
+      // con hash diversi. Chi arriva secondo riceve l'esito del primo.
+      if (caso.stato === 'firmata') {
+        return res.status(409).json({
+          ok: false, error: 'gia_firmata',
+          firmataIl: caso.pdfFinale?.generatoIl, sha256: caso.pdfFinale?.sha256,
+        });
+      }
+      if (!store.puoTransire(caso.stato, 'firmata')) {
+        return res.status(409).json({ ok: false, error: `non_firmabile_da_stato_${caso.stato}` });
+      }
+
+      const { firmaContratto, firmaClausole, clausole1341, luogoFirma } = req.body || {};
+
+      for (const [nome, f] of [['contratto', firmaContratto], ['clausole', firmaClausole]]) {
+        if (!f || typeof f !== 'string' || !f.startsWith('data:image/png;base64,')) {
+          return res.status(400).json({ ok: false, error: `firma_${nome}_mancante` });
+        }
+        if (f.length > 800000) return res.status(413).json({ ok: false, error: `firma_${nome}_troppo_grande` });
+      }
+
+      // Tutte le clausole vessatorie devono essere spuntate una per una.
+      const richieste = elencoClausole(caso);
+      const spunte = { ...(caso.clausole1341 || {}), ...(clausole1341 || {}) };
+      const mancanti = richieste.filter((c) => spunte[c.key] !== true).map((c) => c.key);
+      if (mancanti.length) {
+        return res.status(400).json({ ok: false, error: 'clausole_non_approvate', mancanti });
+      }
+
+      // Minimo indispensabile perché il contratto identifichi le parti.
+      // È volutamente più corto della lista fiscale: un contratto non può
+      // essere invalidato da un campo che serve alla CU, non al consenso.
+      const azienda = caso.mandante?.tipoSoggetto === 'azienda';
+      const obbligatori = azienda
+        ? ['ragioneSociale', 'legaleRapp', 'via', 'comune', 'iban']
+        : ['nome', 'cognome', 'via', 'comune', 'cf', 'iban'];
+      const mancantiAnagrafica = obbligatori.filter((k) => !caso.mandante?.[k]);
+      if (mancantiAnagrafica.length) {
+        return res.status(400).json({ ok: false, error: 'dati_mancanti', campi: mancantiAnagrafica });
+      }
+
+      // Documenti d'identità e visura sono condizione di firma (art. 5.1).
+      // I documenti si contano per titolare, non per tipo: con tre
+      // comproprietari servono sei facciate, non due.
+      const mancantiAllegati = allegatiMancanti(caso);
+      if (mancantiAllegati.length) {
+        return res.status(400).json({
+          ok: false,
+          error: 'allegati_mancanti',
+          mancanti: mancantiAllegati,
+          tipi: [...new Set(mancantiAllegati.map((m) => m.tipo))],
+        });
+      }
+
+      // Comproprietà: ogni titolare deve essere identificato e le quote devono
+      // chiudere a 100, altrimenti l'art. 9 ripartirebbe su una base sbagliata.
+      const comprop = caso.comproprietari || [];
+      if (comprop.length) {
+        const incompleti = comprop.filter((c) => !c.nome || !c.cognome || !c.cf || !c.quota);
+        if (incompleti.length) {
+          return res.status(400).json({ ok: false, error: 'comproprietari_incompleti' });
+        }
+        const suddiviso = caso.pagamento?.modalita === 'suddiviso';
+        if (suddiviso && comprop.some((c) => !c.iban)) {
+          return res.status(400).json({ ok: false, error: 'iban_comproprietari_mancanti' });
+        }
+        const somma = [caso.mandante, ...comprop]
+          .reduce((t, p) => t + (parseFloat(String(p.quota || 0).replace(',', '.')) || 0), 0);
+        if (Math.abs(somma - 100) > 0.5) {
+          return res.status(400).json({ ok: false, error: 'quote_non_valide', somma });
+        }
+      }
+
+      const ora = new Date().toISOString();
+      const casoFirmato = {
+        ...caso,
+        clausole1341: spunte,
+        // Il luogo è standardizzato sulla sede di Houzly: il contratto si
+        // conclude lì, coerentemente col foro competente dell'art. 19.3.
+        luogoFirma: luogoFirma || caso.luogoFirma || LUOGO_FIRMA_STANDARD,
+        dataFirma: new Date().toLocaleDateString('it-IT'),
+        firme: {
+          contratto: { dataUrl: firmaContratto, ts: ora },
+          clausole: { dataUrl: firmaClausole, ts: ora },
+        },
+        tokenHash: '(non riportato)',
+        audit: [
+          ...(caso.audit || []),
+          store.eventoAudit('Clausole 1341-1342 approvate singolarmente', req),
+          store.eventoAudit('Firma apposta e contratto perfezionato', req),
+        ],
+      };
+
+      const template = getTemplate(caso.templateVersione || VERSIONE_ATTIVA);
+      const snapshot = risolviTemplate(template, casoFirmato);
+      const { buffer, sha256, bytes } = await generaPdf(snapshot, casoFirmato, { bozza: false });
+
+      const key = `contratti/${caso.riferimento}/contratto-firmato.pdf`;
+      await r2Upload(key, buffer, 'application/pdf');
+
+      // Il passaggio a "firmata" è condizionato allo stato precedente: se due
+      // richieste arrivano insieme, solo la prima trova il documento non firmato.
+      const col = await store.cases(getDb);
+      const esito = await col.updateOne(
+        { _id: caso._id, stato: { $ne: 'firmata' } },
+        {
+          // $unset e non null: con null l'indice unique+sparse considererebbe
+          // uguali fra loro tutte le pratiche chiuse e rifiuterebbe la seconda.
+          $unset: { tokenHash: '' },       // il link non è più riutilizzabile
+          $set: {
+            stato: 'firmata',
+            clausole1341: spunte,
+            luogoFirma: casoFirmato.luogoFirma,
+            dataFirma: casoFirmato.dataFirma,
+            firme: casoFirmato.firme,
+            templateSnapshot: snapshot,    // il testo esatto che è stato firmato
+            pdfFinale: { r2Key: key, sha256, bytes, generatoIl: ora },
+            updatedAt: ora,
+          },
+          $push: {
+            audit: {
+              $each: [
+                store.eventoAudit('Clausole 1341-1342 approvate singolarmente', req),
+                store.eventoAudit(`Firma apposta — SHA-256 ${sha256.slice(0, 16)}…`, req),
+              ],
+            },
+          },
+        }
+      );
+
+      if (esito.matchedCount === 0) {
+        return res.status(409).json({ ok: false, error: 'gia_firmata' });
+      }
+
+      /* — write-back nelle anagrafiche —
+       * Solo adesso: il contratto è firmato, quindi il dato è ufficiale.
+       * Non è dentro il blocco try principale perché un errore qui non deve
+       * annullare una firma già perfezionata e già archiviata su R2: si
+       * registra nell'audit e si segnala al backoffice, non si butta via
+       * il contratto. */
+      let writeBack = null;
+      try {
+        writeBack = await applicaWriteBack(getDb, casoFirmato);
+        const mancanti = campiFiscaliMancanti(casoFirmato);
+        await col.updateOne(
+          { _id: caso._id },
+          {
+            $set: {
+              ownerId: writeBack.ownerId,
+              propertyId: writeBack.propertyId,
+              writeBack: { ...writeBack, eseguitoIl: ora, campiFiscaliMancanti: mancanti },
+            },
+            $push: {
+              audit: store.eventoAudit(
+                `Anagrafiche aggiornate: proprietario ${writeBack.ownerCreato ? 'creato' : 'aggiornato'}` +
+                `, immobile ${writeBack.propCreata ? 'creato' : 'aggiornato'}` +
+                (writeBack.coprops ? `, ${writeBack.coprops} comproprietari` : '') +
+                (mancanti.length ? ` — restano da completare: ${mancanti.join(', ')}` : ''),
+                req
+              ),
+            },
+          }
+        );
+        if (casoFirmato.rinnovo) {
+          await segnaPraticaRinnovata(getDb, casoFirmato);
+          await store.pushAudit(getDb, { _id: caso._id }, store.eventoAudit(
+            `Rinnovo: contratto precedente ${writeBack.rinnovo && writeBack.rinnovo.modo === 'immobile'
+              ? 'aggiornato (immobile tolto dal contratto vecchio)' : 'archiviato come rinnovato'}`, req));
+        }
+        console.log(`[sign/firma] write-back ${caso.riferimento} → owner ${writeBack.ownerId}, prop ${writeBack.propertyId}`);
+      } catch (err) {
+        console.error('[sign/firma] write-back FALLITO:', err.message);
+        await store.pushAudit(getDb, { _id: caso._id },
+          store.eventoAudit(`Aggiornamento anagrafiche FALLITO: ${err.message}`, req));
+        await col.updateOne({ _id: caso._id },
+          { $set: { writeBack: { errore: err.message, tentatoIl: ora } } });
+      }
+
+      // `casoFirmato` e non `caso`: porta i dati come sono stati firmati, e
+      // con pdfFinale l'email interna può riportare l'impronta del PDF.
+      inviaCopie({
+        resend,
+        caso: { ...casoFirmato, pdfFinale: { r2Key: key, sha256, bytes, generatoIl: ora } },
+        buffer,
+        r2GetSignedUrl,
+      }).catch((err) => console.error('[sign/firma] invio copie fallito:', err.message));
+
+      console.log(`[sign/firma] ${caso.riferimento} firmato — ${bytes} byte, sha256 ${sha256.slice(0, 16)}…`);
+      res.json({
+        ok: true, riferimento: caso.riferimento, sha256, firmatoIl: ora,
+        anagraficheAggiornate: !!(writeBack && writeBack.ownerId),
+      });
+    } catch (e) {
+      console.error('[sign/firma]', e);
+      res.status(500).json({ ok: false, error: e.message });
+    }
+  });
+
+  return router;
+}
+
+/* ══════════════════════════════════════════════════════════════════ *
+ * Email
+ * ══════════════════════════════════════════════════════════════════ */
+
+const FROM = process.env.RESEND_FROM_CONTRATTI || 'Houzly <contratti@houzly.it>';
+
+async function inviaInvito({ resend, email, link, caso, baseUrl }) {
+  const struttura = caso.nomeStruttura ? ` per ${caso.nomeStruttura}` : '';
+  const rinnovo = !!caso.rinnovo;
+  const apertura = rinnovo
+    ? `<p>di seguito il link per firmare il <strong>rinnovo</strong> del contratto di mandato${struttura} con Houzly.</p>
+      <p>I suoi dati e quelli dell'immobile sono già compilati: le basterà controllarli,
+         correggere ciò che fosse cambiato, caricare il documento d'identità e firmare.
+         Può interrompere e riprendere in qualsiasi momento: i dati inseriti restano salvati.</p>`
+    : `<p>di seguito il link per completare e firmare il contratto di mandato${struttura} con Houzly.</p>
+      <p>Le verranno chiesti i dati anagrafici, i riferimenti catastali dell'immobile e alcuni
+         documenti. Può interrompere e riprendere in qualsiasi momento: i dati inseriti restano salvati.</p>`;
+  const html = `
+    <div style="font-family:Helvetica,Arial,sans-serif;color:#1a1a1a;max-width:560px">
+      <p>Buongiorno,</p>
+      ${apertura}
+      <p style="margin:28px 0">
+        <a href="${link}" style="background:#170046;color:#fff;padding:14px 28px;
+           border-radius:6px;text-decoration:none;font-weight:bold;display:inline-block">
+          ${rinnovo ? 'Controlla e firma il rinnovo' : 'Compila e firma il contratto'}
+        </a>
+      </p>
+      <p style="font-size:13px;color:#666">
+        Il link è personale e scade fra ${GIORNI_VALIDITA} giorni. Riferimento pratica: ${caso.riferimento}.
+      </p>
+      <p style="font-size:13px;color:#666">
+        Prima di cominciare può dare un'occhiata alla
+        <a href="${baseUrl}/guida-firma.html" style="color:#170046">guida in tre minuti</a>:
+        spiega cosa serve avere sottomano e risponde alle domande più frequenti.
+      </p>
+      <p style="font-size:13px;color:#666">
+        Per qualsiasi dubbio può rispondere a questa email.
+      </p>
+      <p>Houzly Snc<br>www.houzly.it</p>
+    </div>`;
+
+  try {
+    const r = await resend.emails.send({
+      from: FROM,
+      to: email,
+      subject: rinnovo
+        ? `Rinnovo contratto di mandato Houzly${struttura} — da firmare`
+        : `Contratto di mandato Houzly${struttura} — da firmare`,
+      html,
+    });
+    return { success: true, id: r.data?.id };
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
+}
+
+/* Nomi leggibili dei documenti, per i file in allegato e per l'elenco
+   nell'email: "documento_fronte" su un allegato non dice di chi è. */
+const NOME_TIPO = {
+  documento_fronte: 'documento identità fronte',
+  documento_retro: 'documento identità retro',
+  documento: 'documento identità',
+  visura: 'visura catastale',
+  planimetria: 'planimetria',
+  conformita: 'conformità impianti',
+  altro: 'altro documento',
 };
 
-for (const f of Object.values(FONT_FILES)) {
-  if (!fs.existsSync(path.join(FONT_DIR, f))) {
-    throw new Error(
-      `Font mancante: ${f}. Eseguire "npm install @fontsource/roboto" (vedi README).`
-    );
-  }
-}
+/* Resend accetta fino a 40 MB per messaggio, contando la codifica. Si sta
+   larghi: oltre questo tetto i documenti restanti vanno come link invece di
+   essere allegati, così l'email parte comunque. */
+const TETTO_ALLEGATI_BYTE = 18 * 1024 * 1024;
 
-const printer = new PdfPrinter({
-  Roboto: {
-    normal: path.join(FONT_DIR, FONT_FILES.normal),
-    bold: path.join(FONT_DIR, FONT_FILES.bold),
-    italics: path.join(FONT_DIR, FONT_FILES.italics),
-    bolditalics: path.join(FONT_DIR, FONT_FILES.bolditalics),
-  },
-});
+const ORDINE_TIPO = ['documento_fronte', 'documento_retro', 'documento', 'visura',
+  'planimetria', 'conformita', 'altro'];
 
-/* ------------------------------------------------------------------ *
- * Risoluzione placeholder
- * ------------------------------------------------------------------ */
-
-function leggiPercorso(obj, percorso) {
-  return percorso.split('.').reduce((acc, k) => (acc == null ? undefined : acc[k]), obj);
+function nomeFileAllegato(caso, a) {
+  const chi = a.soggettoNome
+    ? '-' + String(a.soggettoNome).replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '')
+    : '';
+  const est = (a.nomeFile || '').split('.').pop();
+  const estensione = est && est.length <= 5 ? est.toLowerCase() : 'jpg';
+  return `${caso.riferimento}-${a.tipo}${chi}.${estensione}`;
 }
 
 /**
- * Sostituisce {{chiave.sottochiave}} con i valori della pratica.
- * Un campo mancante diventa una riga di puntini: il contratto resta leggibile
- * e il buco è visibile, invece di stampare "undefined".
+ * Prepara i documenti raccolti perchè arrivino a info@houzly.it insieme al
+ * contratto: sono la prova dell'identità di chi ha firmato e di chi è
+ * stato rappresentato, e la verifica della titolarità.
+ *
+ * Si allegano per riferimento (Resend scarica l'URL firmato al momento
+ * dell'invio) invece di passare dalla nostra memoria: con quattro titolari
+ * sono nove file, e tenerli tutti in RAM per poi codificarli in base64
+ * costerebbe tre volte il loro peso.
  */
-function sostituisci(testo, dati) {
-  return testo.replace(/\{\{([\w.]+)\}\}/g, (_, chiave) => {
-    const v = leggiPercorso(dati, chiave);
-    if (v === undefined || v === null || v === '') return '__________';
-    return String(v);
-  });
-}
-
-/**
- * Dai campi separati dell'anagrafica ricava i composti leggibili usati nel
- * testo del contratto. I separati sono la verità — li vogliono così DAC7, CU
- * e 770 — ma un contratto non si legge a campi, quindi qui si ricompongono.
- * Un pezzo mancante viene saltato invece di lasciare virgole orfane.
- */
-function arricchisciPersona(p = {}) {
-  const pezzi = (...v) => v.filter((x) => x && String(x).trim()).join(' ');
-
-  const nomeCompleto = p.ragioneSociale
-    ? p.ragioneSociale
-    : pezzi(p.nome, p.cognome) || p.nomeCognome || '';
-
-  const luogoNascitaCompleto = p.comuneNascita
-    ? p.comuneNascita + (p.provNascita ? ` (${String(p.provNascita).toUpperCase()})` : '')
-    : p.luogoNascita || '';
-
-  // "Via Roma 4, 52028 Terranuova Bracciolini (AR)"
-  const civico = pezzi(p.via, p.civico);
-  const localita = pezzi(p.cap, p.comune);
-  const residenzaCompleta = civico || localita
-    ? [civico, localita].filter(Boolean).join(', ') +
-      (p.provincia ? ` (${String(p.provincia).toUpperCase()})` : '')
-    : p.residenza || '';
-
-  return {
-    ...p,
-    nomeCompleto,
-    luogoNascitaCompleto,
-    residenzaCompleta,
-    cfPiva: p.cfPiva || pezzi(p.cf) || p.piva || '',
-  };
-}
-
-/**
- * Stessa logica per l'immobile: indirizzo leggibile dai campi strutturati.
- * I fallback sui nomi vecchi (foglio, particella…) servono alle pratiche
- * aperte prima della v1.9, che altrimenti stamperebbero righe vuote.
- */
-/**
- * Nome del mandante per i metadati e le notifiche. Con i campi separati
- * `nomeCognome` non esiste più: ricomporlo qui evita che il PDF si
- * intitoli "bozza" e che la mail interna mostri un indirizzo email.
- */
-function nomeMandante(m = {}) {
-  const pezzi = (...v) => v.filter((x) => x && String(x).trim()).join(' ');
-  return pezzi(m.nome, m.cognome) || m.ragioneSociale || m.nomeCognome || '';
-}
-
-function arricchisciImmobile(i = {}) {
-  const pezzi = (...v) => v.filter((x) => x && String(x).trim()).join(' ');
-  const strada = pezzi(i.tipoVia, i.viaNome, i.civico);
-  const localita = pezzi(i.cap, i.comune);
-  const indirizzoCompleto = strada || localita
-    ? [strada, localita].filter(Boolean).join(', ') +
-      (i.provincia ? ` (${String(i.provincia).toUpperCase()})` : '')
-    : i.indirizzo || '';
-  return {
-    ...i,
-    indirizzoCompleto,
-    catFoglio: i.catFoglio || i.foglio || '',
-    catPart: i.catPart || i.particella || '',
-    catSub: i.catSub || i.subalterno || '',
-    catCat: i.catCat || i.categoria || '',
-  };
-}
-
-/**
- * Costruisce il blocco "E" delle parti: un solo capoverso se il proprietario è
- * unico, altrimenti intro + una voce per ciascun comproprietario + chiusura.
- * In caso di accredito suddiviso, a ogni voce si aggiunge il suo IBAN.
- */
-function bloccoParti(template, caso, condivisa, suddiviso, azienda) {
-  const mandante = arricchisciPersona(caso.mandante);
-
-  if (!condivisa) {
-    // Una società non ha luogo e data di nascita, e firma per il legale
-    // rappresentante: serve un capoverso diverso, non lo stesso con buchi.
-    const modello = azienda && template.mandanteAzienda
-      ? template.mandanteAzienda
-      : template.mandante;
-    return [sostituisci(modello, { mandante })];
+async function allegatiDocumenti({ caso, r2GetSignedUrl }) {
+  const allegati = (caso.allegati || []).filter((a) => a.r2Key);
+  if (!allegati.length || typeof r2GetSignedUrl !== 'function') {
+    return { attachments: [], elenco: [], nonAllegati: [] };
   }
 
-  const m = template.mandanteMultiplo;
-  if (!m) return [sostituisci(template.mandante, { mandante })];
-
-  const parti = [mandante, ...(caso.comproprietari || []).map(arricchisciPersona)];
-  const voci = parti.map((p) => {
-    let t = sostituisci(m.voce, p);
-    if (suddiviso && p.iban) t = t.replace(/;$/, `, IBAN **${p.iban}**;`);
-    return t;
-  });
-  // L'ultima voce chiude con il punto e virgola sostituito dalla chiusura.
-  return [m.intro, ...voci, m.chiusura];
-}
-
-/** Formula il complemento oggetto dell'art. 11-bis in base ai servizi scelti. */
-function oggettoServizi(verde, piscina) {
-  if (verde && piscina) return 'delle aree verdi pertinenziali e della piscina';
-  if (verde) return 'delle aree verdi pertinenziali';
-  if (piscina) return 'della piscina';
-  return 'del verde e della piscina';
-}
-
-/**
- * Produce lo snapshot: template + dati della pratica, con tutti i placeholder
- * già risolti e la variante corretta dell'art. 11-bis.
- */
-function risolviTemplate(template, caso) {
-  const cond = caso.condizioni || {};
-  const verde = !!cond.verde;
-  const piscina = !!cond.piscina;
-  const accessoriAttivi = verde || piscina;
-
-  const comproprietari = caso.comproprietari || [];
-  const condivisa = comproprietari.length > 0;
-  const suddiviso = (caso.pagamento || {}).modalita === 'suddiviso';
-
-  // Il tipo soggetto lo decide Houzly alla creazione, non il proprietario:
-  // è da lì che discende se c'è la ritenuta e quale art. 8 va nel contratto.
-  const azienda = (caso.mandante || {}).tipoSoggetto === 'azienda';
-  const ritenuta = cond.ritenuta !== undefined ? !!cond.ritenuta : !azienda;
-  const pattuizioni = String(cond.pattuizioni || '').trim();
-
-  // Flag usati dai `soloSe` di premesse, articoli e commi.
-  const flag = {
-    proprietaEsclusiva: !condivisa,
-    proprietaCondivisa: condivisa,
-    pagamentoUnico: condivisa && !suddiviso,
-    pagamentoSuddiviso: condivisa && suddiviso,
-    personaFisica: !azienda,
-    azienda,
-    ritenutaAttiva: ritenuta,
-    ritenutaNonAttiva: !ritenuta,
-    conPattuizioni: !!pattuizioni,
-  };
-
-  const dati = {
-    mandante: arricchisciPersona(caso.mandante),
-    pattuizioni,
-    immobile: arricchisciImmobile(caso.immobile),
-    ...template.defaults,
-    ...cond,
-    // `pattuizioni` è già nel testo dell'art. 20: non deve finire anche fra i
-    // valori sostituibili con la stringa grezza di `cond`.
-    pattuizioni,
-    servizi11bisOggetto: oggettoServizi(verde, piscina),
-  };
-
-  const mappaTesto = (t) => (typeof t === 'string' ? sostituisci(t, dati) : t);
-  const visibile = (x) => !x.soloSe || flag[x.soloSe] === true;
-
-  // L'art. 11-bis ha due varianti che si escludono a vicenda: quella con i
-  // servizi attivati e quella che dichiara l'onere in capo al Mandante.
-  const articoli = template.articoli
-    .filter((a) => {
-      if (a.id === 'art11bis') return accessoriAttivi;
-      if (a.id === 'art11bis_escluso') return !accessoriAttivi;
-      return visibile(a);
-    })
-    .map((a) => ({
-      ...a,
-      titolo: mappaTesto(a.titolo),
-      commi: a.commi.filter(visibile).map((c) => {
-        // Le voci condizionali compaiono solo per i servizi effettivamente scelti.
-        const daCondizionale = (c.elencoCondizionale || [])
-          .filter((v) => cond[v.chiave] === true)
-          .map((v) => v.testo);
-        const { elencoCondizionale, ...resto } = c;
-        return {
-          ...resto,
-          testo: mappaTesto(c.testo),
-          elenco: [...(c.elenco || []), ...daCondizionale].map(mappaTesto),
-        };
-      }),
-    }));
-
-  // La clausola vessatoria dell'art. 11-bis riguarda la limitazione di
-  // responsabilità sui fornitori terzi: senza servizi attivati non esiste.
-  const clausole = {
-    ...template.clausoleVessatorie,
-    elenco: template.clausoleVessatorie.elenco.filter(
-      (c) => c.key !== 'art11bis' || accessoriAttivi
-    ),
-  };
-
-  return {
-    versione: template.versione,
-    dataVersione: template.dataVersione,
-    intestazione: template.intestazione,
-    preambolo: template.preambolo,
-    mandataria: template.mandataria,
-    // Campo storico, tenuto per gli snapshot generati prima dei blocchi
-    // multipli: deve riportare lo stesso testo che finisce nel PDF, non la
-    // variante persona fisica applicata a un'azienda.
-    mandante: bloccoParti(template, caso, false, false, azienda)[0],
-    mandanteBlocchi: bloccoParti(template, caso, condivisa, suddiviso, azienda),
-    premesse: template.premesse
-      .filter(visibile)
-      .map((p) => ({ ...p, testo: mappaTesto(p.testo) })),
-    articoli,
-    clausoleVessatorie: clausole,
-    glossario: {
-      ...template.glossario,
-      voci: template.glossario.voci.filter(visibile),
-    },
-    condizioniApplicate: dati,
-  };
-}
-
-/* ------------------------------------------------------------------ *
- * Helper di formattazione
- * ------------------------------------------------------------------ */
-
-/** Converte **grassetto** in un array di text node pdfmake. */
-function rich(testo, stileBase = {}) {
-  const parti = String(testo).split(/\*\*(.+?)\*\*/gs);
-  return parti.map((p, i) => ({ text: p, bold: i % 2 === 1, ...stileBase }));
-}
-
-function paragrafo(testo, opts = {}) {
-  return { text: rich(testo), alignment: 'justify', margin: [0, 0, 0, 6], ...opts };
-}
-
-/**
- * Comma con il suo numero. Il numero è un nodo noWrap: senza, pdfmake va a capo
- * sul trattino e stampa "11- bis.2" a fine riga.
- */
-function comma(numero, testo) {
-  return {
-    text: [{ text: numero + ' ', noWrap: true }, ...rich(testo)],
-    alignment: 'justify',
-    margin: [0, 0, 0, 6],
-  };
-}
-
-function elencoPuntato(voci) {
-  return {
-    ul: voci.map((v) => ({ text: rich(v), alignment: 'justify' })),
-    margin: [8, 2, 0, 6],
-    fontSize: 9.5,
-  };
-}
-
-/* ------------------------------------------------------------------ *
- * Costruzione documento
- * ------------------------------------------------------------------ */
-
-function buildDocDefinition(snapshot, caso, opts = {}) {
-  const bozza = !!opts.bozza;
-  const int = snapshot.intestazione;
-  const content = [];
-
-  /* --- Frontespizio --- */
-  content.push(
-    { image: LOGO_COPERTINA, width: 250, alignment: 'center', margin: [0, 150, 0, 26] },
-    { text: int.occhiello, style: 'occhiello' },
-    {
-      canvas: [
-        { type: 'line', x1: 0, y1: 0, x2: 515, y2: 0, lineWidth: 2, lineColor: INDIGO },
-      ],
-      margin: [0, 6, 0, 14],
-    },
-    { text: int.titolo, style: 'titoloDoc' },
-    { text: int.sottotitolo, style: 'sottotitoloDoc' },
-    {
-      text: `Modello contratto-tipo \u00b7 Versione ${snapshot.versione} \u00b7 ${snapshot.dataVersione}`,
-      style: 'versione',
-    },
-    {
-      text: caso.riferimento ? `Pratica n. ${caso.riferimento}` : '',
-      style: 'versione',
-      margin: [0, 2, 0, 0],
-    },
-    { text: '', pageBreak: 'after' }
-  );
-
-  /* --- Parti e premesse --- */
-  content.push(
-    { text: int.titolo, style: 'h1' },
-    { text: snapshot.preambolo, style: 'preambolo' },
-    { text: 'TRA', style: 'centrato' },
-    paragrafo(snapshot.mandataria),
-    { text: 'E', style: 'centrato' },
-    // Gli snapshot vecchi hanno solo la stringa singola: si continua a leggerli.
-    ...(snapshot.mandanteBlocchi || [snapshot.mandante]).map((b) => paragrafo(b)),
-    { text: 'PREMESSO CHE', style: 'centrato' }
-  );
-
-  snapshot.premesse.forEach((p) => {
-    content.push({
-      // noWrap sulla lettera: senza, "a-bis)" va a capo sul trattino.
-      text: [{ text: `${p.lettera}) `, bold: true, color: INDIGO, noWrap: true }, ...rich(p.testo)],
-      alignment: 'justify',
-      margin: [14, 0, 0, 5],
-    });
+  const ordinati = allegati.slice().sort((a, b) => {
+    const s = String(a.soggetto || 'mandante').localeCompare(String(b.soggetto || 'mandante'));
+    return s || ORDINE_TIPO.indexOf(a.tipo) - ORDINE_TIPO.indexOf(b.tipo);
   });
 
-  content.push({
-    text: 'TUTTO CI\u00d2 PREMESSO, SI CONVIENE E SI STIPULA QUANTO SEGUE',
-    style: 'centrato',
-    margin: [0, 10, 0, 10],
-  });
+  const attachments = [];
+  const elenco = [];
+  const nonAllegati = [];
+  let peso = 0;
 
-  /* --- Articoli --- */
-  snapshot.articoli.forEach((a) => {
-    content.push({
-      text: `${a.numero} \u2014 ${a.titolo}`,
-      style: 'h2',
-      // Evita che un titolo di articolo resti orfano in fondo alla pagina.
-      headlineLevel: 1,
-    });
-    a.commi.forEach((c) => {
-      content.push(comma(c.n, c.testo));
-      if (c.elenco && c.elenco.length) content.push(elencoPuntato(c.elenco));
-    });
-  });
+  for (const a of ordinati) {
+    const chi = a.soggettoNome ? ` — ${a.soggettoNome}` : '';
+    const voce = `${NOME_TIPO[a.tipo] || a.tipo}${chi}`;
+    const kb = Math.round((a.bytes || 0) / 1024);
 
-  /* --- Firma principale --- */
-  content.push(
-    { text: '', margin: [0, 10, 0, 0] },
-    paragrafo(`Luogo e data: ${caso.luogoFirma || '__________'}, ${caso.dataFirma || '__________'}`),
-    {
-      columns: [
-        { width: '*', stack: bloccoFirma('Il Mandante', caso.firme && caso.firme.contratto, caso) },
-        {
-          width: '*',
-          stack: bloccoFirma('La Mandataria \u2014 Houzly Snc', null, caso, true),
-        },
-      ],
-      columnGap: 30,
-      margin: [0, 10, 0, 0],
+    if (peso + (a.bytes || 0) > TETTO_ALLEGATI_BYTE && attachments.length) {
+      // Oltre il tetto: link valido una settimana invece dell'allegato.
+      try {
+        nonAllegati.push({ voce, url: await r2GetSignedUrl(a.r2Key, 604800) });
+      } catch (e) {
+        nonAllegati.push({ voce, url: null });
+      }
+      continue;
     }
-  );
 
-  /* --- Clausole ex artt. 1341-1342 --- */
-  content.push(
-    { text: '', pageBreak: 'before' },
-    { text: 'Approvazione specifica delle clausole ex artt. 1341 e 1342 c.c.', style: 'h2' },
-    paragrafo(snapshot.clausoleVessatorie.intro),
-    {
-      // Le caselle sono disegnate come vettori, non con i caratteri ☑/☐:
-      // Roboto non contiene quei glifi e verrebbero stampati come quadratini vuoti.
-      stack: snapshot.clausoleVessatorie.elenco.map((c) => ({
-        columns: [
-          { width: 16, ...casella(((caso.clausole1341 || {})[c.key]) === true) },
-          { width: '*', text: c.label, bold: true, fontSize: 9.5 },
-        ],
-        margin: [8, 0, 0, 5],
-      })),
-      margin: [0, 2, 0, 10],
-    },
-    paragrafo(
-      'Il Mandante dichiara di aver preso visione integrale del testo contrattuale e di approvare ' +
-        'specificamente, con distinta sottoscrizione, ciascuna delle clausole sopra elencate.'
-    ),
-    {
-      columns: [
-        {
-          width: '*',
-          stack: bloccoFirma(
-            'Il Mandante (approvazione specifica)',
-            caso.firme && caso.firme.clausole,
-            caso
-          ),
-        },
-        { width: '*', text: '' },
-      ],
-      margin: [0, 10, 0, 0],
-    }
-  );
-
-  /* --- Appendice glossario --- */
-  content.push(
-    { text: '', pageBreak: 'before' },
-    { text: snapshot.glossario.titolo, style: 'h1' },
-    { text: snapshot.glossario.nota, style: 'preambolo' },
-    {
-      table: {
-        headerRows: 1,
-        widths: [130, '*'],
-        body: [
-          [
-            { text: 'Termine', style: 'thead' },
-            { text: 'Definizione', style: 'thead' },
-          ],
-          ...snapshot.glossario.voci.map((v) => [
-            { text: v.termine, bold: true, fontSize: 9, color: INDIGO },
-            { text: v.definizione, fontSize: 9, alignment: 'justify' },
-          ]),
-        ],
-      },
-      layout: {
-        fillColor: (row) => (row === 0 ? INDIGO : row % 2 === 0 ? '#F5F5F7' : null),
-        hLineColor: () => '#DDDDDD',
-        vLineColor: () => '#DDDDDD',
-      },
-      margin: [0, 6, 0, 0],
-    }
-  );
-
-  /* --- Pagina di audit (solo sul definitivo) --- */
-  if (!bozza && caso.audit && caso.audit.length) {
-    content.push({ text: '', pageBreak: 'before' }, ...paginaAudit(caso, snapshot));
-  }
-
-  return {
-    content,
-    pageSize: 'A4',
-    pageMargins: [55, 62, 55, 55],
-    info: {
-      title: `Contratto mandato Houzly \u2014 ${nomeMandante(caso.mandante) || 'bozza'}`,
-      author: 'Houzly Snc',
-      subject: 'Contratto di mandato con rappresentanza e mandato all\u2019incasso',
-    },
-    defaultStyle: { font: 'Roboto', fontSize: 9.5, lineHeight: 1.25, color: '#1A1A1A' },
-
-    header: () => ({
-      margin: [55, 22, 55, 0],
-      stack: [
-        {
-          columns: [
-            { image: LOGO_HEADER, width: 74, margin: [0, 1, 0, 0] },
-            {
-              text: int.headerDx,
-              fontSize: 8,
-              color: GRIGIO,
-              alignment: 'right',
-              width: '*',
-              margin: [0, 6, 0, 0],
-            },
-          ],
-        },
-        {
-          canvas: [
-            { type: 'line', x1: 0, y1: 2, x2: 485, y2: 2, lineWidth: 1.5, lineColor: ORO },
-          ],
-        },
-      ],
-    }),
-
-    footer: (currentPage, pageCount) => ({
-      margin: [55, 8, 55, 0],
-      columns: [
-        { text: int.footer, fontSize: 7.5, color: GRIGIO, width: '*' },
-        {
-          text: `Pag. ${currentPage} / ${pageCount}`,
-          fontSize: 7.5,
-          color: GRIGIO,
-          alignment: 'right',
-          width: 'auto',
-        },
-      ],
-    }),
-
-    background: bozza
-      ? () => ({
-          text: 'BOZZA \u2014 NON FIRMATO',
-          color: ORO,
-          opacity: 0.18,
-          bold: true,
-          fontSize: 58,
-          alignment: 'center',
-          margin: [0, 380, 0, 0],
-        })
-      : undefined,
-
-    styles: {
-      occhiello: { fontSize: 10, bold: true, alignment: 'center', color: INDIGO, margin: [0, 0, 0, 0] },
-      titoloDoc: { fontSize: 18, bold: true, alignment: 'center', color: INDIGO, margin: [0, 0, 0, 6] },
-      sottotitoloDoc: { fontSize: 11, italics: true, alignment: 'center', margin: [0, 0, 0, 16] },
-      versione: { fontSize: 9, alignment: 'center', color: GRIGIO },
-      h1: { fontSize: 12.5, bold: true, color: INDIGO, margin: [0, 0, 0, 8] },
-      h2: { fontSize: 10.5, bold: true, color: INDIGO, margin: [0, 10, 0, 5] },
-      preambolo: { fontSize: 8.5, italics: true, color: GRIGIO, alignment: 'justify', margin: [0, 0, 0, 10] },
-      centrato: { alignment: 'center', bold: true, color: INDIGO, margin: [0, 8, 0, 6] },
-      thead: { bold: true, color: '#FFFFFF', fontSize: 9, margin: [0, 3, 0, 3] },
-      audit: { fontSize: 8, color: '#333333' },
-    },
-  };
-}
-
-/** Casella di spunta disegnata a vettori (quadrato + eventuale segno di spunta). */
-function casella(spuntata) {
-  const canvas = [
-    {
-      type: 'rect',
-      x: 0,
-      y: 1,
-      w: 9,
-      h: 9,
-      lineWidth: 0.8,
-      lineColor: spuntata ? INDIGO : '#999999',
-    },
-  ];
-  if (spuntata) {
-    canvas.push(
-      { type: 'line', x1: 2, y1: 5.5, x2: 4, y2: 8, lineWidth: 1.3, lineColor: INDIGO },
-      { type: 'line', x1: 4, y1: 8, x2: 7.5, y2: 2.8, lineWidth: 1.3, lineColor: INDIGO }
-    );
-  }
-  return { canvas };
-}
-
-/** Blocco firma: immagine se presente, altrimenti riga vuota da firmare a penna. */
-function bloccoFirma(etichetta, firma, caso, mandataria = false) {
-  const stack = [{ text: etichetta, bold: true, color: INDIGO, fontSize: 9.5, margin: [0, 0, 0, 4] }];
-
-  if (firma && firma.dataUrl) {
-    stack.push({ image: firma.dataUrl, fit: [170, 48] });
-  } else if (mandataria) {
-    // Timbro e firma di Houzly: sempre presente, salvo override esplicito.
-    // Stesso ingombro della firma del Mandante, così i due blocchi restano allineati.
-    stack.push({ image: caso.firmaMandataria || FIRMA_MANDATARIA, fit: [170, 48] });
-  } else {
-    stack.push({ text: '', margin: [0, 22, 0, 0] });
-  }
-
-  stack.push({
-    canvas: [{ type: 'line', x1: 0, y1: 0, x2: 190, y2: 0, lineWidth: 0.7, lineColor: '#999999' }],
-    margin: [0, 2, 0, 3],
-  });
-
-  if (mandataria) {
-    stack.push({ text: 'Timbro e firma della Mandataria', fontSize: 7.5, color: GRIGIO });
-  }
-
-  if (firma && firma.ts) {
-    stack.push({
-      text: `Firmato elettronicamente il ${new Date(firma.ts).toLocaleString('it-IT')}`,
-      fontSize: 7.5,
-      color: GRIGIO,
-    });
-  }
-  return stack;
-}
-
-/**
- * Pagina di audit allegata al PDF firmato.
- * È la parte che, in caso di contestazione, sostiene la firma elettronica
- * semplice: va tenuta dentro il documento, non solo in database.
- */
-function paginaAudit(caso, snapshot) {
-  const righe = caso.audit.map((e) => [
-    { text: new Date(e.ts).toLocaleString('it-IT'), style: 'audit' },
-    { text: e.evento, style: 'audit' },
-    { text: e.ip || '\u2014', style: 'audit' },
-    { text: (e.userAgent || '\u2014').slice(0, 70), style: 'audit' },
-  ]);
-
-  return [
-    { text: 'ATTESTAZIONE DI PROCESSO DI FIRMA ELETTRONICA', style: 'h1' },
-    {
-      text:
-        'Documento generato automaticamente dal sistema Houzly. Riporta la sequenza degli eventi ' +
-        'registrati durante la compilazione e la sottoscrizione del contratto, ai fini della ' +
-        'formazione della prova ex art. 20 CAD e art. 2712 c.c.',
-      style: 'preambolo',
-    },
-    {
-      table: {
-        widths: [110, '*', 75, 120],
-        body: [
-          [
-            { text: 'Riferimento pratica', bold: true, style: 'audit' },
-            { text: caso.riferimento || caso._id || '\u2014', style: 'audit', colSpan: 3 },
-            {},
-            {},
-          ],
-          [
-            { text: 'Versione template', bold: true, style: 'audit' },
-            { text: snapshot.versione, style: 'audit', colSpan: 3 },
-            {},
-            {},
-          ],
-          [
-            { text: 'Email destinataria', bold: true, style: 'audit' },
-            { text: caso.email || '\u2014', style: 'audit', colSpan: 3 },
-            {},
-            {},
-          ],
-          [
-            { text: 'Token invito', bold: true, style: 'audit' },
-            {
-              text: caso.tokenHash || '\u2014',
-              style: 'audit',
-              colSpan: 3,
-            },
-            {},
-            {},
-          ],
-        ],
-      },
-      layout: 'lightHorizontalLines',
-      margin: [0, 0, 0, 14],
-    },
-    { text: 'Registro eventi', style: 'h2' },
-    {
-      table: {
-        headerRows: 1,
-        widths: [78, '*', 70, 130],
-        body: [
-          [
-            { text: 'Data e ora', style: 'thead' },
-            { text: 'Evento', style: 'thead' },
-            { text: 'IP', style: 'thead' },
-            { text: 'Dispositivo', style: 'thead' },
-          ],
-          ...righe,
-        ],
-      },
-      layout: {
-        fillColor: (row) => (row === 0 ? INDIGO : null),
-        hLineColor: () => '#DDDDDD',
-        vLineColor: () => '#DDDDDD',
-      },
-    },
-    {
-      text:
-        '\nL\u2019impronta informatica (SHA-256) del presente documento \u00e8 registrata negli archivi ' +
-        'della Mandataria al momento della generazione e ne garantisce l\u2019integrit\u00e0: qualsiasi ' +
-        'modifica successiva produrrebbe un\u2019impronta diversa.',
-      style: 'preambolo',
-    },
-  ];
-}
-
-/* ------------------------------------------------------------------ *
- * API
- * ------------------------------------------------------------------ */
-
-function generaPdf(snapshot, caso, opts = {}) {
-  return new Promise((resolve, reject) => {
-    let doc;
     try {
-      doc = printer.createPdfKitDocument(buildDocDefinition(snapshot, caso, opts));
-    } catch (err) {
-      return reject(err);
+      const path = await r2GetSignedUrl(a.r2Key, 3600);
+      attachments.push({ filename: nomeFileAllegato(caso, a), path });
+      peso += a.bytes || 0;
+      elenco.push(`${voce} (${kb} KB)`);
+    } catch (e) {
+      console.error('[sign/firma] allegato non recuperabile:', a.r2Key, e.message);
+      nonAllegati.push({ voce, url: null });
     }
-    const chunks = [];
-    doc.on('data', (c) => chunks.push(c));
-    doc.on('error', reject);
-    doc.on('end', () => {
-      const buffer = Buffer.concat(chunks);
-      resolve({
-        buffer,
-        sha256: crypto.createHash('sha256').update(buffer).digest('hex'),
-        bytes: buffer.length,
-      });
-    });
-    doc.end();
+  }
+
+  return { attachments, elenco, nonAllegati };
+}
+
+async function inviaCopie({ resend, caso, buffer, r2GetSignedUrl }) {
+  const contratto = {
+    filename: `contratto-${caso.riferimento}.pdf`,
+    content: buffer.toString('base64'),
+  };
+
+  /* — copia al proprietario: solo il contratto — */
+  const html = `
+    <div style="font-family:Helvetica,Arial,sans-serif;color:#1a1a1a;max-width:560px">
+      <p>Buongiorno,</p>
+      <p>in allegato trova copia del contratto di mandato firmato, riferimento
+         <strong>${caso.riferimento}</strong>.</p>
+      <p>Le consigliamo di conservarlo. Una copia è archiviata anche nei nostri sistemi.</p>
+      <p>Grazie per aver scelto Houzly.</p>
+      <p>Houzly Snc<br>www.houzly.it</p>
+    </div>`;
+
+  await resend.emails.send({
+    from: FROM, to: caso.email,
+    subject: `Contratto di mandato Houzly ${caso.riferimento} — copia firmata`,
+    html, attachments: [contratto],
+  });
+
+  /* — copia interna: contratto più tutti i documenti raccolti — */
+  const { attachments, elenco, nonAllegati } =
+    await allegatiDocumenti({ caso, r2GetSignedUrl });
+
+  const m = caso.mandante || {};
+  const cop = (caso.comproprietari || [])
+    .filter((c) => c.nome || c.cognome)
+    .map((c) => `${[c.nome, c.cognome].filter(Boolean).join(' ')} — CF ${c.cf || 'mancante'}, quota ${c.quota || '?'}%`);
+
+  const riga = (etichetta, valore) =>
+    valore ? `<tr><td style="padding:2px 10px 2px 0;color:#666">${etichetta}</td><td>${valore}</td></tr>` : '';
+
+  const htmlInterno = `
+    <div style="font-family:Helvetica,Arial,sans-serif;color:#1a1a1a;max-width:620px">
+      <p><strong>${caso.riferimento}</strong> firmato da
+         ${nomeMandante(m) || caso.email}.</p>
+      <table style="font-size:13px;border-collapse:collapse">
+        ${riga('Struttura', caso.nomeStruttura)}
+        ${riga('Email', caso.email)}
+        ${riga('CF / P.IVA', m.cf || m.piva || '')}
+        ${riga('IBAN', m.iban)}
+        ${riga('Immobile', [caso.immobile?.viaNome, caso.immobile?.comune].filter(Boolean).join(', '))}
+        ${riga('CIN', caso.immobile?.cin)}
+        ${riga('Quota del firmatario', m.quota ? m.quota + '%' : '')}
+      </table>
+      ${cop.length ? `<p style="font-size:13px"><strong>Comproprietari</strong><br>${cop.join('<br>')}</p>` : ''}
+      ${elenco.length
+        ? `<p style="font-size:13px"><strong>Documenti in allegato</strong><br>· ${elenco.join('<br>· ')}</p>`
+        : '<p style="font-size:13px;color:#9c2231"><strong>Nessun documento allegato</strong> — da verificare in archivio.</p>'}
+      ${nonAllegati.length
+        ? `<p style="font-size:13px"><strong>Troppo grandi per l’allegato</strong>, link valido una settimana:<br>${
+            nonAllegati.map((x) => x.url
+              ? `· <a href="${x.url}">${x.voce}</a>`
+              : `· ${x.voce} (link non disponibile)`).join('<br>')}</p>`
+        : ''}
+      <p style="font-size:12px;color:#666">SHA-256 del PDF: ${caso.pdfFinale?.sha256 || ''}</p>
+    </div>`;
+
+  await resend.emails.send({
+    from: FROM, to: 'info@houzly.it',
+    subject: `[Contratti] ${caso.riferimento} firmato — ${nomeMandante(m) || caso.email}`,
+    html: htmlInterno,
+    attachments: [contratto, ...attachments],
   });
 }
 
 module.exports = {
-  nomeMandante, risolviTemplate, generaPdf, buildDocDefinition, sostituisci };
+  createContractsAdminRouter,
+  createContractsPublicRouter,
+  GIORNI_VALIDITA,
+  // Esposte per i test: sono le regole che decidono se si può firmare.
+  documentiRichiesti,
+  allegatiMancanti,
+};
