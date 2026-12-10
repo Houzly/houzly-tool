@@ -894,7 +894,7 @@ input.row-cb{width:16px;height:16px;cursor:pointer;accent-color:var(--blue)}
   <div class="nav-group"><div class="nav-group-label">Sistema</div>
     <div class="nav-item" onclick="showPage('impostazioni')"><span class="nav-icon">&#9881;</span> Impostazioni</div>
   </div>
-  <div class="sidebar-footer">Houzly Snc di Carella Daniele e Ruberti Romeo<br>P.IVA 02499920516<br>Via A. de Gasperi 90, Terranuova Bracciolini<br><span style="opacity:0.5;font-size:9px">build v132 · 04/12 · Costi extra (gas) al proprietario</span></div>
+  <div class="sidebar-footer">Houzly Snc di Carella Daniele e Ruberti Romeo<br>P.IVA 02499920516<br>Via A. de Gasperi 90, Terranuova Bracciolini<br><span style="opacity:0.5;font-size:9px">build v134 · 10/12 · PDF transitorio su un foglio</span></div>
 </nav>
 <!-- MAIN -->
 <div id="main">
@@ -2034,6 +2034,10 @@ input.row-cb{width:16px;height:16px;cursor:pointer;accent-color:var(--blue)}
       <div class="toggle-row">
         <div><div class="toggle-label">Pulizie al Proprietario</div><div class="toggle-sub">Le spese pulizia vengono rimborsate al proprietario (aggiunte al canone e incluse nella base cedolare)</div></div>
         <label class="toggle"><input type="checkbox" id="prop-pulizie-owner"><span class="toggle-slider"></span></label>
+      </div>
+      <div class="toggle-row">
+        <div><div class="toggle-label">Pulizia fissa (&euro;)</div><div class="toggle-sub">Se impostata, la sync Smoobu usa sempre questo importo e ogni prenotazione diversa compare in &laquo;Da verificare&raquo;. Vuoto = nessun controllo.</div></div>
+        <input type="number" id="prop-pulizia-fissa" step="0.01" min="0" placeholder="—" style="width:90px">
       </div>
       <div class="toggle-row">
         <div><div class="toggle-label">Imposta di Soggiorno trattenuta da Houzly</div><div class="toggle-sub">Houzly incassa l'imposta dagli ospiti e la versa al Comune. Disattiva se la gestisce il proprietario o la piattaforma (es. Airbnb convenzionato).</div></div>
@@ -3479,8 +3483,12 @@ function trSectionHTML(list, isGroup){
   var MESI=['gennaio','febbraio','marzo','aprile','maggio','giugno','luglio','agosto','settembre','ottobre','novembre','dicembre'];
   function e(s){ return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
   function pc(n){ return String(+n).replace('.',','); }
-  function th(t,r){ return '<th style="padding:6px 5px;background:#0f1535;color:#fff;font-size:9px;text-transform:uppercase;letter-spacing:.04em;font-weight:700;text-align:'+(r?'right':'left')+';vertical-align:bottom">'+t+'</th>'; }
-  function td(v,r,x){ return '<td style="padding:6px 5px;border-bottom:1px solid #e5eaf5;font-size:10.5px;color:#1a1a2e;text-align:'+(r?'right':'left')+';font-variant-numeric:tabular-nums;white-space:nowrap;'+(x||'')+'">'+v+'</td>'; }
+  // v134: tabelle compatte a larghezza fissa → entrano sempre nel foglio A4 (niente barra di scorrimento nel PDF)
+  function th(t,r){ return '<th style="padding:5px 3px;background:#0f1535;color:#fff;font-size:7.5px;line-height:1.25;text-transform:uppercase;letter-spacing:.02em;font-weight:700;white-space:normal;word-break:normal;text-align:'+(r?'right':'left')+';vertical-align:bottom">'+t+'</th>'; }
+  function td(v,r,x){ return '<td style="padding:5px 3px;border-bottom:1px solid #e5eaf5;font-size:9px;line-height:1.3;color:#1a1a2e;text-align:'+(r?'right':'left')+';font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:clip;vertical-align:middle;'+(x||'')+'">'+v+'</td>'; }
+  function tblOpen(iva){ var w=iva?['8%','12%','5%','10%','8%','9%','8%','10%','10%','10%']:['9%','13%','5%','11%','9%','10%','11%','11%','11%'];
+    // colonne: payout, periodo, notti, incasso, pulizia, houzly, [iva], bonifico, cedolare, netto
+    return '<table style="width:100%;table-layout:fixed;border-collapse:collapse;margin-bottom:12px"><colgroup>'+w.map(function(x){return '<col style="width:'+x+'">';}).join('')+'</colgroup>'; }
   function cell(l,v){ return '<div style="padding:8px 10px;background:#f7f9ff;border:1px solid #e5eaf5;border-radius:6px"><div style="font-size:9px;text-transform:uppercase;letter-spacing:.06em;color:#6b7280;font-weight:700;margin-bottom:3px">'+l+'</div><div style="font-size:11.5px;color:#1a1a2e;font-weight:600;line-height:1.35">'+v+'</div></div>'; }
   var out='';
   list.forEach(function(b){
@@ -3496,13 +3504,13 @@ function trSectionHTML(list, isGroup){
       var badge=x.reale
         ?' <span style="font-size:8.5px;font-weight:800;color:#047857;background:#d1fae5;border-radius:4px;padding:1px 5px">REALE</span>'
         :' <span style="font-size:8.5px;font-weight:800;color:#6b7280;background:#eef0f4;border-radius:4px;padding:1px 5px">STIMA</span>';
-      return '<tr>'+td(x.n+'°'+badge,0,bg)+td(dateIt(x.dal).slice(0,6)+dateIt(x.dal).slice(8)+' – '+dateIt(x.al).slice(0,6)+dateIt(x.al).slice(8),0,bg)+td(x.notti,1,bg)
+      return '<tr>'+td(x.n+'°'+badge,0,bg)+td(dateIt(x.dal).slice(0,6)+dateIt(x.dal).slice(8)+' –<br>'+dateIt(x.al).slice(0,6)+dateIt(x.al).slice(8),0,bg)+td(x.notti,1,bg)
         +td(eur(x.importo),1,bg)+td(x.pulizia?'- '+eur(x.pulizia):'—',1,bg)+td('- '+eur(x.houzly),1,bg)
         +(hasIva?td('- '+eur(x.iva),1,bg):'')+td(eur(x.bonifico),1,bg+'color:#2d3fe0;font-weight:700;')
         +td(eur(x.cedolare),1,bg+'color:#b45309;')+td(eur(x.netto_reale),1,bg)+'</tr>';
     }
     var T=P.tot;
-    var totRow='<tr>'+td('<strong>Totale contratto</strong>',0,'border-top:2px solid #0f1535')+td('',0,'border-top:2px solid #0f1535')+td(T.notti,1,'border-top:2px solid #0f1535;font-weight:700')
+    var totRow='<tr>'+td('<strong>Totale contratto</strong>',0,'border-top:2px solid #0f1535;white-space:normal')+td('',0,'border-top:2px solid #0f1535')+td(T.notti,1,'border-top:2px solid #0f1535;font-weight:700')
       +td(eur(T.importo),1,'border-top:2px solid #0f1535;font-weight:700')+td(T.pulizia?'- '+eur(T.pulizia):'—',1,'border-top:2px solid #0f1535;font-weight:700')
       +td('- '+eur(T.houzly),1,'border-top:2px solid #0f1535;font-weight:700')+(hasIva?td('- '+eur(T.iva),1,'border-top:2px solid #0f1535;font-weight:700'):'')
       +td(eur(T.bonifico),1,'border-top:2px solid #0f1535;font-weight:800;color:#2d3fe0')+td(eur(T.cedolare),1,'border-top:2px solid #0f1535;font-weight:700;color:#b45309')
@@ -3530,14 +3538,14 @@ function trSectionHTML(list, isGroup){
           +cell('Compenso Houzly',pc(P.perc)+'%'+(percContr>P.perc?'<br><span style="font-weight:500;font-size:10.5px">anziché '+pc(percContr)+'% da mandato</span>':''))
         +'</div>'
         +'<div style="font-size:10px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;color:#0f1535;margin:4px 0 6px">Payout del periodo</div>'
-        +'<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;margin-bottom:12px">'+head+c.tr_blocchi.map(function(x){return riga(x,false);}).join('')+'</table></div>'
+        +'<div>'+tblOpen(hasIva)+head+c.tr_blocchi.map(function(x){return riga(x,false);}).join('')+'</table></div>'
         +'<div style="display:flex;flex-wrap:wrap;gap:10px;margin-bottom:16px">'
           +'<div style="flex:1;min-width:150px;padding:9px 12px;background:#eef2ff;border-radius:8px"><div style="font-size:9.5px;color:#4b5563;text-transform:uppercase;font-weight:700;letter-spacing:.05em">Bonifico al proprietario</div><div style="font-size:17px;font-weight:800;color:#2d3fe0">'+eur(c.canone)+'</div></div>'
           +'<div style="flex:1;min-width:150px;padding:9px 12px;background:#fff7ed;border-radius:8px"><div style="font-size:9.5px;color:#4b5563;text-transform:uppercase;font-weight:700;letter-spacing:.05em">Cedolare da accantonare</div><div style="font-size:17px;font-weight:800;color:#b45309">'+eur(c.cedolare_accantonare)+'</div></div>'
           +'<div style="flex:1;min-width:150px;padding:9px 12px;background:#ecfdf5;border-radius:8px"><div style="font-size:9.5px;color:#4b5563;text-transform:uppercase;font-weight:700;letter-spacing:.05em">Netto reale</div><div style="font-size:17px;font-weight:800;color:#047857">'+eur(c.netto_reale)+'</div></div>'
         +'</div>'
         +'<div style="font-size:10px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;color:#0f1535;margin:4px 0 6px">Piano completo dei payout</div>'
-        +'<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;margin-bottom:12px">'+head+P.blocchi.map(function(x){return riga(x,!!sel[x.n]);}).join('')+totRow+'</table></div>'
+        +'<div>'+tblOpen(hasIva)+head+P.blocchi.map(function(x){return riga(x,!!sel[x.n]);}).join('')+totRow+'</table></div>'
         +'<div style="padding:11px 14px;background:#fffaf0;border:1px solid #f5c97b;border-radius:8px;font-size:11px;color:#5a4a20;line-height:1.6">'
           +'<div style="font-weight:800;color:#92400e;margin-bottom:4px">Note fiscali</div>'
           +'<div>&bull; <strong>Nessuna ritenuta d\'acconto</strong>: non è una locazione breve (contratto oltre 30 giorni), quindi Houzly non trattiene il 21% e questi importi non rientrano in F24 cod. 1919 né in Certificazione Unica.</div>'
@@ -4180,8 +4188,10 @@ function renderPostImportCheck(){
   var direttaPulSmoobu = allBks.filter(function(b){ return matchesPostImportCheck(b,'diretta_pul_smoobu'); });
   var syncRecuperate = allBks.filter(function(b){ return matchesPostImportCheck(b,'sync_recuperata'); });
   var soggiornoLungo = allBks.filter(function(b){ return matchesPostImportCheck(b,'soggiorno_lungo_payout'); });
+  try{ pfSeed(); }catch(e){}
+  var pulFissa = allBks.filter(function(b){ return matchesPostImportCheck(b,'pul_fissa'); }); // v133
   var totIssues = airbnbNoPul.length + direttaNoPul.length + direttaNoTot.length + cavalloDaConf.length + antIncompleti.length + bookingNoTax.length
-    + syncConflict.length + syncCancelDoc.length + direttaPulSmoobu.length + syncRecuperate.length + soggiornoLungo.length;
+    + syncConflict.length + syncCancelDoc.length + direttaPulSmoobu.length + syncRecuperate.length + soggiornoLungo.length + pulFissa.length;
   if(totIssues === 0){
     // Card verde — tutto ok
     container.innerHTML = '<div style="background:linear-gradient(135deg,#dcfce7,#bbf7d0);border:1px solid #86efac;border-radius:var(--radius-lg);padding:14px 18px;display:flex;align-items:center;gap:12px">'
@@ -4221,6 +4231,10 @@ function renderPostImportCheck(){
   }
   if(soggiornoLungo.length){
     html += chip(soggiornoLungo.length, '<strong>&#128197; Soggiorni lunghi (28+ notti)</strong>: verifica base reale (Airbnb applica sconti mensili) e imposta la competenza mensile', 'Vai a Prenotazioni', 'goToPostImportCheck(\'soggiorno_lungo_payout\')');
+  }
+  if(pulFissa.length){
+    var _pfN={}; pulFissa.forEach(function(b){ var f=pfDi(b.proprieta_id); _pfN[nomeProp(b.proprieta_id)]=f?f.val:0; });
+    html += chip(pulFissa.length, '<strong>&#129529; Pulizia diversa dall\'importo fisso</strong>: '+Object.keys(_pfN).map(function(k){return k+' sempre '+eur(_pfN[k]);}).join(', '), 'Vai a Prenotazioni', 'goToPostImportCheck(\'pul_fissa\')');
   }
   if(airbnbNoPul.length){
     html += chip(airbnbNoPul.length, 'Prenotazioni Airbnb <strong>senza pulizia</strong>', 'Vai a Prenotazioni', 'goToPostImportCheck(\'airbnb_no_pul\')');
@@ -4274,6 +4288,8 @@ function matchesPostImportCheck(b, type){
   if(type==='sync_cancel_doc') return !!b._sync_cancelled;
   if(type==='diretta_pul_smoobu') return b.canale==='Diretta' && !!b._pul_da_confermare && +b.pulizia>0;
   if(type==='sync_recuperata') return !!b._sync_recuperata;
+  // v133: pulizia diversa dall'importo fisso della struttura (es. Villa Fiorita €60)
+  if(type==='pul_fissa'){ var f=pfDi(b.proprieta_id); return !!f && !b.black && !b.transitorio && !b._sync_cancelled && (!f.dal||(b.checkin||'')>=f.dal) && r2(+b.pulizia||0)!==r2(f.val); }
   return false;
 }
 
@@ -4304,7 +4320,7 @@ function unmarkCheckVerified(bookingId, type){
 }
 // Etichette leggibili per i tipi di check
 function checkTypeLabel(type){
-  var m={airbnb_no_pul:'Pulizia mancante (Airbnb)',diretta_no_pul:'Pulizia mancante (Diretta)',diretta_no_tot:'Importo mancante (Diretta)',booking_no_tax:'Tassa soggiorno mancante (Booking)',cavallo_no_mese:'Mese competenza da confermare',sync_conflict:'Smoobu diverso da una tua modifica',sync_cancel_doc:'Cancellata su Smoobu: elimina o tieni',diretta_pul_smoobu:'Pulizia Diretta da Smoobu da confermare',sync_recuperata:'Recuperata da Smoobu: verifica mese del report',soggiorno_lungo_payout:'Soggiorno lungo 28+ notti: verifica payout e competenza mensile'};
+  var m={pul_fissa:'Pulizia diversa dall\'importo fisso',airbnb_no_pul:'Pulizia mancante (Airbnb)',diretta_no_pul:'Pulizia mancante (Diretta)',diretta_no_tot:'Importo mancante (Diretta)',booking_no_tax:'Tassa soggiorno mancante (Booking)',cavallo_no_mese:'Mese competenza da confermare',sync_conflict:'Smoobu diverso da una tua modifica',sync_cancel_doc:'Cancellata su Smoobu: elimina o tieni',diretta_pul_smoobu:'Pulizia Diretta da Smoobu da confermare',sync_recuperata:'Recuperata da Smoobu: verifica mese del report',soggiorno_lungo_payout:'Soggiorno lungo 28+ notti: verifica payout e competenza mensile'};
   return m[type]||type;
 }
 
@@ -4318,7 +4334,8 @@ var _postImportLabels = {
   sync_cancel_doc: 'Cancellate su Smoobu da decidere',
   diretta_pul_smoobu: 'Diretta con pulizia da Smoobu da confermare',
   sync_recuperata: 'Recuperate da Smoobu (arrivo prima del 1° settembre)',
-  soggiorno_lungo_payout: 'Soggiorni lunghi 28+ notti da impostare'
+  soggiorno_lungo_payout: 'Soggiorni lunghi 28+ notti da impostare',
+  pul_fissa: 'Pulizia diversa dall\'importo fisso della struttura'
 };
 
 // v53: click su un check → vai a Prenotazioni con filtro applicato (rispetta periodo Dashboard)
@@ -5263,6 +5280,7 @@ function openModalProprieta(){
   document.getElementById('prop-indirizzo').value='';
   document.getElementById('prop-cin').value='';
   var _psn=document.getElementById('prop-smoobu-nome');if(_psn)_psn.value='';
+  var _pfE=document.getElementById('prop-pulizia-fissa');if(_pfE)_pfE.value=''; // v133
   // Reset campi catastali + indirizzo strutturato + codice comune + commissione override
   ['prop-cat-comune','prop-cat-foglio','prop-cat-part','prop-cat-sub','prop-cat-cat','prop-codice-comune','prop-tipo-via','prop-via-nome','prop-n-civico','prop-scala','prop-interno','prop-houzly-perc','prop-iva22-override'].forEach(function(id){
     var el=document.getElementById(id);if(el)el.value='';
@@ -5292,6 +5310,7 @@ function saveProprieta(){
     cin:document.getElementById('prop-cin').value.trim().toUpperCase(),
     smoobu_nome:(document.getElementById('prop-smoobu-nome')||{value:''}).value.trim(),
     pulizie_owner:document.getElementById('prop-pulizie-owner').checked,
+    pulizia_fissa:(function(){var e=document.getElementById('prop-pulizia-fissa');return e&&+e.value>0?r2(+e.value):null;})(), // v133
     tassa_trattenuta:!!(document.getElementById('prop-tassa-trattenuta')&&document.getElementById('prop-tassa-trattenuta').checked),
     // Dati catastali per DAC7/CU
     cat_comune:(document.getElementById('prop-cat-comune')||{value:''}).value.trim(),
@@ -5311,6 +5330,8 @@ function saveProprieta(){
     houzly_perc:houzlyPercRaw===''?null:parseFloat(houzlyPercRaw),
     iva22_override:ivaRaw===''?null:(ivaRaw==='1')
   };
+  // v133: data da cui vale la pulizia fissa (per non segnalare il passato)
+  if(obj2.pulizia_fissa){ var _oP=editId2&&DB.proprieta.find(function(x){return x.id===editId2;}); obj2.pulizia_fissa_dal=(_oP&&+_oP.pulizia_fissa>0&&_oP.pulizia_fissa_dal)||new Date().toISOString().slice(0,10); }
   if(editId2){var i2=DB.proprieta.findIndex(function(x){return x.id===editId2;});if(i2>=0)DB.proprieta[i2]=Object.assign({},DB.proprieta[i2],obj2);else DB.proprieta.push(obj2);toast('Proprietà aggiornata ✓');}
   else{DB.proprieta.push(obj2);toast('Proprietà salvata ✓');}
   saveDB();
@@ -5328,6 +5349,7 @@ function editProp(id){
     document.getElementById('prop-cin').value=p.cin||'';
     var _psn2=document.getElementById('prop-smoobu-nome');if(_psn2)_psn2.value=p.smoobu_nome||'';
     document.getElementById('prop-pulizie-owner').checked=!!p.pulizie_owner;
+    var _ePF=document.getElementById('prop-pulizia-fissa'); if(_ePF) _ePF.value=(+p.pulizia_fissa>0)?p.pulizia_fissa:''; // v133
     var elTT=document.getElementById('prop-tassa-trattenuta');if(elTT)elTT.checked=!!p.tassa_trattenuta;
     document.getElementById('prop-owner-sel').value=p.proprietario_id||'';
     // Carico dati catastali
@@ -5782,6 +5804,15 @@ function viewPren(id){
   }
 
   document.getElementById('vp-title').textContent='Prenotazione — '+(b.ospite_nome||'');
+  // v133: pulizia diversa dall'importo fisso della struttura
+  if(matchesPostImportCheck(b,'pul_fissa')){
+    var _pfv=pfDi(b.proprieta_id);
+    html+='<div style="margin-top:10px;padding:10px 14px;background:rgba(245,166,35,0.08);border:1.5px solid rgba(245,166,35,0.35);border-radius:var(--radius);font-size:12px;color:#c47a00;display:flex;align-items:center;gap:8px;flex-wrap:wrap">'
+      +'<span style="flex:1;min-width:200px">&#9888; Pulizia <strong>'+eur(+b.pulizia||0)+'</strong>: per '+esc(nomeProp(b.proprieta_id))+' deve essere sempre <strong>'+eur(_pfv.val)+'</strong></span>'
+      +'<button class="btn btn-sm btn-primary" onclick="pfCorreggi(\''+b.id+'\')">Imposta '+eur(_pfv.val)+'</button>'
+      +'<button class="btn btn-sm btn-outline" onclick="markCheckVerified(\''+b.id+'\',\'pul_fissa\');viewPren(\''+b.id+'\')">OK così</button>'
+      +'</div>';
+  }
   // v57: anomalie verificate manualmente (con possibilità di riattivarle)
   if(Array.isArray(b.verified_checks) && b.verified_checks.length){
     html+=section('Anomalie verificate');
@@ -8868,6 +8899,7 @@ function processSmoobu(file){
         var pulizia=0;
         if(isBooking)pulizia=parseSmoobuDetail(detail,'costo pulizia');
         var exCsv=smoobuExtraOwner(detail,[],isBooking); // v132: gas & co. al proprietario
+        var _pfC=pfDi(propObj.id); if(_pfC&&pulizia>0) pulizia=_pfC.val; // v133
 
         // Tassa di soggiorno:
         // Booking→'Tassa di soggiorno' nei Dettagli
@@ -16618,6 +16650,8 @@ function syncDerive(item){
   if(!pulizia&&item.directPay&&+item.directPay.cleaning>0) pulizia=+item.directPay.cleaning;
   // v132: costi extra da girare al proprietario (gas, riscaldamento, legna…)
   var ex=smoobuExtraOwner(detail,pe,isBooking);
+  // v133: struttura con pulizia fissa → quando Smoobu riporta una pulizia, vale l'importo fisso
+  var _pf=propObj?pfDi(propObj.id):null; if(_pf&&pulizia>0) pulizia=_pf.val;
   // Tassa di soggiorno: come il CSV
   var tassaTot=0;
   if(isBooking) tassaTot=parseSmoobuDetail(detail,'tassa di soggiorno')||syncNum(r['city-tax']);
@@ -18118,6 +18152,23 @@ function srUnmark(aptId){
 // (La Capannina di Azzurra, le 8 unità de Il Pino, Tenuta La Bandita, San Niccolò a Olmeto).
 // Inserite una sola volta; dopo si gestiscono dall'elenco (Annulla / Aggiungi a mano).
 var SR_SEED_V125=['mn6n8i06pnx','mn6n0v9ku7l','mn6n17xthtr','mn6n1gbdgyb','mn6n1zktvko','mn6n25nq542','mn6n2bi23lz','mn6n2k23i4w','mn6n3l8fwiy','mpwjadp2b6f','mn6n7r36n36'];
+// v133: pulizia fissa per struttura (es. Villa Fiorita sempre €60).
+// La sync Smoobu la applica da sola; l'alert "Da verificare" segnala ogni prenotazione diversa.
+function pfDi(pid){ var p=(DB.proprieta||[]).find(function(x){return x.id===pid;}); return (p&&+p.pulizia_fissa>0)?{val:+p.pulizia_fissa,dal:p.pulizia_fissa_dal||''}:null; }
+function pfSeed(){
+  if(!DB||!Array.isArray(DB.proprieta)||!DB.config||DB.config.pulizia_fissa_seed_v133) return;
+  var p=DB.proprieta.find(function(x){return x.id==='mn6n79lxlc2';})||DB.proprieta.find(function(x){return /villa fiorita/i.test(x.nome||'');});
+  if(p&&!(+p.pulizia_fissa>0)){ p.pulizia_fissa=60; p.pulizia_fissa_dal='2026-11-01'; }
+  DB.config.pulizia_fissa_seed_v133=new Date().toISOString();
+  saveDB();
+}
+function pfCorreggi(id){
+  var b=DB.prenotazioni.find(function(x){return x.id===id;}); if(!b) return;
+  var f=pfDi(b.proprieta_id); if(!f) return;
+  b.pulizia=f.val; b.calc=doCalc(b); saveDB();
+  if(document.getElementById('modal-view-pren')&&document.getElementById('modal-view-pren').classList.contains('open')) viewPren(id);
+  renderPrenotazioni(); toast('Pulizia impostata a '+eur(f.val)+' ✓');
+}
 function srSeed(){
   if(!DB||!Array.isArray(DB.proprieta)||!DB.proprieta.length) return;
   if(DB.config&&DB.config.smoobu_rimosse_seed_v125) return;
@@ -18578,6 +18629,7 @@ function dxRender(){
   var root=document.getElementById('dx-root'); if(!root) return;
   _dxSeriesCache=null;
   try{ if(typeof srSeed==='function') srSeed(); }catch(e){} // v127: elenco strutture tolte da Smoobu
+  try{ pfSeed(); }catch(e){} // v133
   try{
     dxRenderFiltri();
     root.innerHTML=dxOggi()+dxTrend()+(typeof vzRenderAll==='function'?vzRenderAll():'')+dxPlanning()+dxClassifica();
