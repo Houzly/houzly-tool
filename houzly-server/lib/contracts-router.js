@@ -769,6 +769,9 @@ function createContractsAdminRouter(deps) {
         ...esito,
         ownerCreato: prima.ownerCreato || esito.ownerCreato,
         propCreata: prima.propCreata || esito.propCreata,
+        // I valori di prima della firma sono quelli del primo giro: un
+        // riallineamento li troverebbe già sovrascritti.
+        precedenti: prima.precedenti || esito.precedenti,
         copropsAggiunti: [
           ...(prima.copropsAggiunti || []),
           ...(esito.copropsAggiunti || []).filter(
