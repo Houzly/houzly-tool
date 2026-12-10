@@ -1043,17 +1043,27 @@ async function anteprimaPulizia(getDb, riferimentiVivi) {
     contratti: contratti.filter((k) => !idOrfani.has(k.id)),
   };
 
+  /* Schede create da una pratica che non c'è più ma ancora citate da
+   * qualcosa: non si rimuovono, ma si mostrano col motivo. Senza, una scheda
+   * di prova che resta in anagrafica sembrerebbe un errore del modulo,
+   * mentre c'è un dato preciso che la tiene in vita. */
+  const trattenuti = [];
+
   const schede = (elenco, tipo, istantanea) => {
     const orfani = [];
     const inutilizzati = [];
     for (const r of elenco) {
       const usi = usatoAltrove(istantanea, r.id, {});
-      if (usi.length) continue;
       const nome = tipo === 'proprieta'
         ? (r.nome || '(senza nome)')
         : ([r.nome, r.cognome].filter(Boolean).join(' ') || r.ragione_sociale || '(senza nome)');
       const voce = { id: r.id, nome, pratica: r.creato_da_contratto || null };
-      if (r.creato_da_contratto && !vivi.has(r.creato_da_contratto)) orfani.push(voce);
+      const orfana = r.creato_da_contratto && !vivi.has(r.creato_da_contratto);
+      if (usi.length) {
+        if (orfana) trattenuti.push({ ...voce, tipo, usatoIn: usi.map(descriviUso) });
+        continue;
+      }
+      if (orfana) orfani.push(voce);
       else if (!r.creato_da_contratto) inutilizzati.push(voce);
     }
     return { orfani, inutilizzati };
@@ -1090,8 +1100,23 @@ async function anteprimaPulizia(getDb, riferimentiVivi) {
     immobiliInutilizzati: imm.inutilizzati,
     proprietariOrfani: own.orfani,
     proprietariInutilizzati: own.inutilizzati,
+    trattenuti,
     totale: contrattiOrfani.length + imm.orfani.length + own.orfani.length,
   };
+}
+
+/** Raccolte del documento di stato, con un nome leggibile per l'avviso. */
+const NOMI_RACCOLTE = {
+  prenotazioni: 'una prenotazione', bookings: 'una prenotazione', proprieta: 'un immobile',
+  proprietari: 'un proprietario', contratti: 'un contratto', ricevute: 'una ricevuta',
+  anticipi: 'un anticipo', pulizie: 'una pulizia', spese: 'una spesa',
+};
+
+/** "prenotazioni[12].proprieta_id" → "una prenotazione (prenotazioni[12].proprieta_id)". */
+function descriviUso(percorso) {
+  const radice = String(percorso).split(/[.[]/)[0];
+  const nome = NOMI_RACCOLTE[radice];
+  return nome ? `${nome} (${percorso})` : percorso;
 }
 
 /**
