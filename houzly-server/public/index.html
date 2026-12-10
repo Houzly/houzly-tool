@@ -1200,7 +1200,7 @@ input.row-cb{width:16px;height:16px;cursor:pointer;accent-color:var(--blue)}
   <div id="ctr-import-report"></div>
   <div class="card" id="ctr-archivio-box" style="display:none">
     <div style="padding:12px 16px 0;font-size:11px;color:var(--text-light);text-transform:uppercase;letter-spacing:.06em;font-weight:600">
-      Archivio del modulo precedente — sola consultazione
+      Contratti in vigore e archivio — ↻ Rinnova apre il rinnovo nel modulo Contratti
     </div>
     <div class="table-wrap">
       <table>
@@ -3652,7 +3652,11 @@ function getBookingFee(prop){
 // proprietario), perché un comproprietario può riguardare solo alcuni immobili.
 // Fallback su owner.coprops per compatibilità con dati vecchi.
 function getPropertyCoprops(propId, owner){
-  var c=DB.contratti.find(function(k){return (k.prop_ids||[]).indexOf(propId)>=0 && (k.coprops&&k.coprops.length);});
+  // Con i rinnovi lo stesso immobile può comparire su più contratti: vale
+  // quello in vigore, cioè il più recente non rinnovato. Quello vecchio resta
+  // in archivio ma non deve più decidere i co-intestatari.
+  var c=(DB.contratti||[]).filter(function(k){return (k.prop_ids||[]).indexOf(propId)>=0 && (k.coprops&&k.coprops.length) && k.stato!=='rinnovato';})
+    .sort(function(a,b){return String(b.data||b.created||'').localeCompare(String(a.data||a.created||''));})[0];
   if(c && c.coprops && c.coprops.length) return c.coprops;
   return (owner && owner.coprops && owner.coprops.length) ? owner.coprops : [];
 }
@@ -14571,13 +14575,20 @@ function renderContratti(){
     var nProps=(c.prop_ids||[]).length;
     var regime=c.ritenuta?'Ritenuta 21%':'Azienda (fattura)';
     var ivaL=c.iva==='esclusa'?' + IVA':' IVA incl.';
-    var statoOpts=['bozza','inviato','firmato'].map(function(s){
+    var statoOpts=['bozza','inviato','firmato','rinnovato'].map(function(s){
       return '<option value="'+s+'"'+(c.stato===s?' selected':'')+'>'+s.charAt(0).toUpperCase()+s.slice(1)+'</option>';
     }).join('');
     var statoColor=c.stato==='firmato'?'var(--green)':(c.stato==='inviato'?'var(--orange)':'var(--text-light)');
+    var rinnovato=c.stato==='rinnovato';
+    // Contratto in vigore: firmato e non sostituito da un rinnovo.
+    var inVigore=c.stato==='firmato';
     return '<tr>'
       +'<td><strong>'+escHtml(owner?nomeOwner(owner.id):'—')+'</strong>'
-        +(c.pratica_rif?'<br><span style="font-size:10.5px;color:var(--green)">\u2714 firmato digitalmente \u00b7 '+escHtml(c.pratica_rif)+'</span>':'')+(c.testo_override?'<br><span style="font-size:10.5px;color:#5b21b6">\u270e testo personalizzato</span>':'')+'</td>'
+        +(c.pratica_rif?'<br><span style="font-size:10.5px;color:var(--green)">\u2714 firmato digitalmente \u00b7 '+escHtml(c.pratica_rif)+'</span>':'')
+        +(c.rinnova?'<br><span style="font-size:10.5px;color:#1c6ea3">\u21bb rinnovo del contratto precedente</span>':'')
+        +(rinnovato?'<br><span style="font-size:10.5px;color:var(--text-light)">archiviato \u00b7 rinnovato da '+escHtml(c.rinnovato_da||'una pratica successiva')+'</span>':'')
+        +(inVigore&&!rinnovato?'<br><span style="font-size:10.5px;color:var(--green);font-weight:600">\u25cf in vigore</span>':'')
+        +(c.testo_override?'<br><span style="font-size:10.5px;color:#5b21b6">\u270e testo personalizzato</span>':'')+'</td>'
       +'<td>'+nProps+' immobil'+(nProps===1?'e':'i')+((c.coprops&&c.coprops.length)?'<br><span style="font-size:10.5px;color:var(--text-light)">+'+c.coprops.length+' co-intestatar'+(c.coprops.length===1?'io':'i')+'</span>':'')+'</td>'
       +'<td>'+c.perc+'%'+ivaL+'</td>'
       +'<td style="font-size:12px">'+regime+'</td>'
@@ -14585,11 +14596,17 @@ function renderContratti(){
       +'<td><select onchange="ctrSetStato(\''+c.id+'\',this.value)" style="padding:4px 8px;border:1.5px solid var(--border);border-radius:6px;font-size:12px;color:'+statoColor+';font-weight:600">'+statoOpts+'</select></td>'
       +'<td style="white-space:nowrap">'
         +'<button class="btn btn-sm btn-outline" onclick="ctrPreviewById(\''+c.id+'\')">\ud83d\udc41 Contratto</button> '
+        +(!rinnovato&&(c.prop_ids||[]).length?'<button class="btn btn-sm btn-outline" onclick="ctrRinnova(\''+c.id+'\')">\u21bb Rinnova</button> ':'')
         +'<button class="btn btn-sm btn-ghost" onclick="ctrEdit(\''+c.id+'\')">\u270e</button> '
         +'<button class="btn btn-sm btn-ghost" onclick="ctrDelete(\''+c.id+'\')" style="color:var(--red)">\u2715</button>'
       +'</td>'
     +'</tr>';
   }).join('');
+}
+// Il rinnovo si crea nel modulo Contratti, che riparte da questo contratto:
+// stesse anagrafiche, condizioni modificabili, link di firma al proprietario.
+function ctrRinnova(id){
+  location.href = '/contratti.html?rinnova=' + encodeURIComponent(id);
 }
 function ctrSetStato(id,v){
   ctrEnsure();
