@@ -1101,7 +1101,8 @@ async function pulizia(){
 
   const certi = p.contrattiOrfani.length + p.immobiliOrfani.length + p.proprietariOrfani.length;
   const dubbi = p.immobiliInutilizzati.length + p.proprietariInutilizzati.length;
-  if(!certi && !dubbi) return mostra('Anagrafica in ordine, nessun residuo');
+  const tenuti = p.trattenuti || [];
+  if(!certi && !dubbi && !tenuti.length) return mostra('Anagrafica in ordine, nessun residuo');
 
   const voce = (tipo, x, dettaglio, spuntato) =>
     '<label class="pul-voce"><input type="checkbox" data-tipo="' + tipo + '" value="'
@@ -1137,9 +1138,24 @@ async function pulizia(){
       + '</div>';
   }
 
+  if(tenuti.length){
+    html += '<div class="pul-gruppo"><p class="pul-tit">Restano perché ancora usate</p>'
+      + '<p class="pul-nota">Create da una pratica che non esiste più, ma qualcosa le nomina ancora. '
+      + 'Non si rimuovono da qui: se quel dato è di prova, toglilo prima dal gestionale e poi '
+      + 'ripremi 🧹.</p>'
+      + tenuti.map(x => '<div class="pul-voce" style="cursor:default"><span><b>' + esc(x.nome)
+        + '</b><small>' + (x.tipo === 'proprieta' ? 'immobile' : 'proprietario')
+        + (x.pratica ? ' · pratica ' + esc(x.pratica) : '') + '<br>usato da: '
+        + esc((x.usatoIn || []).slice(0, 4).join('; ')) + '</small></span></div>').join('')
+      + '</div>';
+  }
+
   document.getElementById('pul-intro').textContent = certi
     ? 'I residui di pratiche eliminate sono già selezionati. Controlli il secondo gruppo prima di confermare.'
-    : 'Nessun residuo di pratiche eliminate. Qui sotto le schede che non risulta usi nessuno.';
+    : dubbi
+      ? 'Nessun residuo di pratiche eliminate. Qui sotto le schede che non risulta usi nessuno.'
+      : 'Niente da rimuovere. Qui sotto le schede di prova che restano e il dato che le tiene.';
+  document.getElementById('pul-conferma').style.display = (certi || dubbi) ? '' : 'none';
   document.getElementById('pul-elenco').innerHTML = html;
   document.getElementById('velo-pulizia').hidden = false;
 }
