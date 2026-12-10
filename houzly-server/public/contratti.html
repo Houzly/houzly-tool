@@ -148,6 +148,24 @@ label>span em{font-style:normal;font-weight:400;color:var(--text-dim)}
 .primario:disabled{opacity:.5}
 
 .vuoto{text-align:center;padding:50px 20px;color:var(--text-dim)}
+
+/* ── rinnovo e articoli aggiuntivi ── */
+.modo{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:16px}
+.modo button{border:1px solid var(--border);background:var(--bg);color:var(--text-mid);
+  border-radius:var(--radius-sm);padding:11px;font:inherit;font-size:14px;cursor:pointer}
+.modo button.on{background:var(--navy);color:#fff;border-color:var(--navy)}
+.box-rinnovo{background:rgba(71,169,228,.08);border:1px solid rgba(71,169,228,.35);
+  border-radius:var(--radius-sm);padding:12px 13px;margin-bottom:14px;font-size:13px;line-height:1.45}
+.box-rinnovo b{color:var(--text)}
+select:disabled{opacity:.6}
+.art{border:1px solid var(--border);border-radius:var(--radius-sm);padding:12px;margin-bottom:10px;background:var(--bg)}
+.art-top{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;font-size:13px;font-weight:600}
+.art-top button{background:none;border:0;color:var(--red);font:inherit;font-size:13px;cursor:pointer}
+.art input[type=text],.art textarea{background:var(--surface)}
+.agg{width:100%;border:1px dashed var(--border);background:var(--surface);color:var(--text);
+  border-radius:var(--radius-sm);padding:11px;font:inherit;font-size:14px;cursor:pointer;margin-bottom:14px}
+.tag-rinnovo{display:inline-block;font-size:11px;font-weight:600;color:#1c6ea3;
+  background:rgba(71,169,228,.15);border-radius:12px;padding:2px 9px;margin-left:6px;vertical-align:middle}
 .toast{position:fixed;left:50%;transform:translateX(-50%);bottom:26px;background:var(--navy);
   color:#fff;padding:11px 20px;border-radius:22px;font-size:13.5px;opacity:0;
   transition:opacity .3s;pointer-events:none;z-index:60;max-width:88vw;text-align:center}
@@ -197,8 +215,24 @@ label>span em{font-style:normal;font-weight:400;color:var(--text-dim)}
   </div>
 
   <main>
-    <div class="nuovo">
-      <h2>Nuovo contratto di mandato</h2>
+    <div class="nuovo" id="box-nuovo">
+      <h2 id="n-titolo">Nuovo contratto di mandato</h2>
+
+      <div class="modo">
+        <button type="button" id="m-nuovo" class="on" onclick="setModo('nuovo')">Nuovo contratto</button>
+        <button type="button" id="m-rinnovo" onclick="setModo('rinnovo')">↻ Rinnovo</button>
+      </div>
+
+      <div id="blocco-rinnovo" class="hidden">
+        <label><span>Contratto da rinnovare *</span>
+          <select id="n-contratto" onchange="contrattoScelto()">
+            <option value="">— Scegli il contratto in vigore —</option>
+          </select>
+          <div class="hint">Proprietario, immobile e condizioni si precompilano dal contratto
+            in vigore. Al proprietario arriva il modulo con i suoi dati già compilati: li
+            controlla, carica il documento d'identità e firma.</div></label>
+        <div class="box-rinnovo hidden" id="rinnovo-info"></div>
+      </div>
 
       <label><span>Mandante (proprietario)</span>
         <select id="n-owner" onchange="ownerScelto()">
@@ -239,8 +273,19 @@ label>span em{font-style:normal;font-weight:400;color:var(--text-dim)}
         </select>
         <div class="hint" id="n-soggetto-hint"></div></label>
 
+      <label><span>Durata</span>
+        <select id="n-tipo-durata" onchange="durataCambiata()">
+          <option value="anni">In anni, con rinnovo tacito</option>
+          <option value="data">Fino a una data fissa, senza rinnovo tacito</option>
+        </select></label>
+      <label id="lbl-scadenza" class="hidden"><span>Data di scadenza *</span>
+        <input type="date" id="n-scadenza" style="width:100%;padding:12px 13px;border:1px solid var(--border);
+          border-radius:var(--radius-sm);font:inherit;font-size:16px;background:var(--bg);color:var(--text)">
+        <div class="hint">Art. 4.1: il contratto vale fino a questa data e poi cessa da solo,
+          senza bisogno di disdetta.</div></label>
+
       <div class="tris">
-        <label><span>Durata (anni)</span>
+        <label id="lbl-durata"><span>Durata (anni)</span>
           <input type="number" id="n-durata" min="1" max="5" value="1"></label>
         <label><span>Preavviso recesso (mesi)</span>
           <input type="number" id="n-preavviso" min="1" max="12" value="6"></label>
@@ -260,6 +305,13 @@ label>span em{font-style:normal;font-weight:400;color:var(--text-dim)}
         <div class="hint">Testo libero, scritto da voi. Nel contratto compare come
           articolo finale, con la clausola che lo fa prevalere sulle condizioni
           generali in caso di contrasto.</div></label>
+
+      <div class="sezione">Articoli aggiuntivi <em style="text-transform:none;letter-spacing:0;font-weight:400">— numerati dentro l'Art. 20</em></div>
+      <div class="hint" style="margin:-4px 0 10px">Ogni articolo ha titolo e testo. Prevale sulle
+        condizioni generali. Se lo spunti, il proprietario lo approva una per una con la seconda
+        firma (artt. 1341-1342 c.c.): fallo per penali, vincoli e rinunce.</div>
+      <div id="n-articoli"></div>
+      <button type="button" class="agg" onclick="aggiungiArticolo()">+ Aggiungi un articolo</button>
 
       <div class="hint" style="margin:14px 0 10px">
         Luogo della firma: <strong>Terranuova Bracciolini</strong> (sede Houzly).
@@ -289,6 +341,10 @@ label>span em{font-style:normal;font-weight:400;color:var(--text-dim)}
 
 <script>
 'use strict';
+
+/* Stato del modulo: nuovo contratto oppure rinnovo di uno in vigore. */
+let modo = 'nuovo';
+let articoli = [];
 
 /* Con i campi anagrafici separati `nomeCognome` non esiste più: nelle
    pratiche nuove va ricomposto, altrimenti l'elenco mostrerebbe un
@@ -439,13 +495,15 @@ function disegnaElenco(){
     if(p.createdAt) meta.push('creata ' + dataIt(p.createdAt));
     if(firmata && p.pdfFinale) meta.push('firmata ' + dataIt(p.pdfFinale.generatoIl));
     if(nAll) meta.push(nAll + (nAll === 1 ? ' allegato' : ' allegati'));
+    if(p.rinnovo) meta.push('\u21bb rinnovo di ' + esc(p.rinnovo.praticaRif || ('contratto del ' + dataBreve(p.rinnovo.data))));
+    if(p.rinnovataDa) meta.push('rinnovata da ' + esc(p.rinnovataDa));
     if(!chiusa && p.scadenzaAt) meta.push('scade ' + dataIt(p.scadenzaAt));
 
     return `
     <div class="card">
       <div class="card-top">
         <div style="min-width:0">
-          <div class="rif">${esc(p.riferimento)}</div>
+          <div class="rif">${esc(p.riferimento)}${p.rinnovo ? '<span class="tag-rinnovo">Rinnovo</span>' : ''}</div>
           <div class="who">${esc(nome)}</div>
         </div>
         <div class="stato s-${p.stato}">${ETICHETTE[p.stato] || p.stato}</div>
@@ -454,6 +512,7 @@ function disegnaElenco(){
       <div class="azioni">
         ${firmata
           ? `<button class="az forte" onclick="scaricaPdf('${p.riferimento}')">Scarica il PDF</button>
+             ${p.rinnovataDa ? '' : `<button class="az" onclick="rinnovaPratica('${p.riferimento}')">\u21bb Rinnova</button>`}
              <button class="az" onclick="riallinea('${p.riferimento}')">Riallinea anagrafiche</button>`
           : chiusa ? ''
           : `<button class="az forte" onclick="rigenera('${p.riferimento}')">Nuovo link e invio</button>
@@ -480,11 +539,20 @@ async function caricaAnagrafiche(){
     const d = await api('/anagrafiche');
     if(!d.ok) return;
     ANAG = d;
+    ANAG.contratti = d.contratti || [];
+    riempiContratti();
     const so = document.getElementById('n-owner');
     so.innerHTML = '<option value="">— Nuovo proprietario, non ancora in anagrafica —</option>' +
       d.proprietari.map(o => `<option value="${esc(o.id)}">${esc(o.etichetta)}` +
         (o.tipo === 'azienda' ? ' (azienda)' : '') + '</option>').join('');
     propScelta();
+
+    // Arrivo dal pulsante "Rinnova" del gestionale: /contratti.html?rinnova=<id>
+    const daRinnovare = new URLSearchParams(location.search).get('rinnova');
+    if(daRinnovare){
+      history.replaceState(null, '', location.pathname);
+      apriRinnovo(daRinnovare);
+    }
   }catch(e){ /* la pagina resta usabile: si crea tutto da zero */ }
 }
 
@@ -540,6 +608,11 @@ function soggettoCambiato(){
 async function crea(){
   const email = document.getElementById('n-email').value.trim();
   if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return mostra('Email non valida');
+  if(modo === 'rinnovo' && !V('n-contratto')) return mostra('Scegli il contratto da rinnovare');
+  const aData = V('n-tipo-durata') === 'data';
+  if(aData && !V('n-scadenza')) return mostra('Indica la data di scadenza');
+  const artValidi = leggiArticoli();
+  if(artValidi.some(a => !a.titolo)) return mostra('Ogni articolo aggiuntivo ha bisogno di un titolo');
 
   const btn = document.getElementById('n-btn');
   btn.disabled = true; btn.textContent = 'Creazione…';
@@ -551,6 +624,7 @@ async function crea(){
       nomeStruttura: V('n-struttura') || null,
       ownerId: V('n-owner') || null,
       propertyId: V('n-prop') || null,
+      rinnovo: modo === 'rinnovo' ? { contrattoId: V('n-contratto') } : null,
       // Il tipo soggetto lo decide il backoffice: comanda la ritenuta e
       // quale versione dell'art. 8 finisce nel contratto.
       mandante: { tipoSoggetto: soggetto },
@@ -564,10 +638,18 @@ async function crea(){
         pattuizioni: V('n-extra'),
         verde: document.getElementById('n-verde').checked,
         piscina: document.getElementById('n-piscina').checked,
+        scadenzaFissa: aData ? V('n-scadenza') : null,
+        articoliAggiuntivi: artValidi,
       },
     })});
 
-    if(!d.ok) return mostra('Errore: ' + d.error);
+    if(!d.ok){
+      if(d.error === 'rinnovo_gia_in_corso')
+        return mostra('C\u2019\u00e8 gi\u00e0 un rinnovo aperto per questo contratto: ' + d.riferimento);
+      if(d.error === 'contratto_gia_rinnovato')
+        return mostra('Questo contratto \u00e8 gi\u00e0 stato rinnovato da ' + (d.da || 'un\u2019altra pratica'));
+      return mostra('Errore: ' + d.error);
+    }
 
     // Il link in chiaro non è più recuperabile dopo questa risposta:
     // se l'email non è partita, va copiato adesso.
@@ -578,14 +660,233 @@ async function crea(){
       mostra('Creata, ma email NON inviata — link copiato negli appunti');
     }
 
-    ['n-email','n-struttura','n-extra'].forEach(id => { document.getElementById(id).value = ''; });
-    ['n-verde','n-piscina'].forEach(id => { document.getElementById(id).checked = false; });
-    document.getElementById('n-owner').value = '';
-    document.getElementById('n-prop').value = '';
-    propScelta();
+    azzeraModulo();
+    caricaAnagrafiche();
     carica();
   }catch(e){ /* reload già partito */ }
-  finally{ btn.disabled = false; btn.textContent = 'Crea e invia l\u2019invito'; }
+  finally{ btn.disabled = false; aggiornaPulsante(); }
+}
+
+/* ── rinnovo ───────────────────────────────────────────────────── */
+
+function nomeOwnerAnag(id){
+  const o = ANAG.proprietari.find(x => x.id === id);
+  return o ? o.etichetta : '(proprietario non trovato)';
+}
+function nomePropAnag(id){
+  const p = ANAG.proprieta.find(x => x.id === id);
+  return p ? p.nome : '';
+}
+function dataBreve(iso){
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(iso || ''));
+  return m ? m[3] + '/' + m[2] + '/' + m[1] : '';
+}
+
+/**
+ * Contratti rinnovabili: quelli in vigore. Uno già rinnovato non si propone,
+ * perché il contratto in vigore è ormai il suo rinnovo.
+ */
+function riempiContratti(){
+  const sel = document.getElementById('n-contratto');
+  const lista = (ANAG.contratti || [])
+    .filter(k => k.stato !== 'rinnovato' && (k.propIds || []).length)
+    .map(k => ({k, etichetta: nomeOwnerAnag(k.ownerId) + ' \u2014 '
+      + (k.propIds.map(nomePropAnag).filter(Boolean).join(', ') || 'immobile')
+      + (k.data ? ' \u00b7 ' + dataBreve(k.data) : '')
+      + (k.praticaRif ? ' \u00b7 ' + k.praticaRif : ' \u00b7 cartaceo')}))
+    .sort((a,b) => a.etichetta.localeCompare(b.etichetta, 'it'));
+  sel.innerHTML = '<option value="">\u2014 Scegli il contratto in vigore \u2014</option>'
+    + lista.map(x => `<option value="${esc(x.k.id)}">${esc(x.etichetta)}</option>`).join('');
+}
+
+function setModo(m){
+  modo = m;
+  document.getElementById('m-nuovo').classList.toggle('on', m === 'nuovo');
+  document.getElementById('m-rinnovo').classList.toggle('on', m === 'rinnovo');
+  document.getElementById('blocco-rinnovo').classList.toggle('hidden', m !== 'rinnovo');
+  document.getElementById('n-titolo').textContent = m === 'rinnovo'
+    ? 'Rinnovo contratto di mandato' : 'Nuovo contratto di mandato';
+  // Nel rinnovo proprietario e immobile sono quelli del contratto scelto.
+  document.getElementById('n-owner').disabled = m === 'rinnovo';
+  document.getElementById('n-prop').disabled = m === 'rinnovo';
+  if(m === 'nuovo'){
+    document.getElementById('n-contratto').value = '';
+    document.getElementById('rinnovo-info').classList.add('hidden');
+  }
+  aggiornaPulsante();
+}
+
+function aggiornaPulsante(){
+  document.getElementById('n-btn').textContent = modo === 'rinnovo'
+    ? 'Crea e invia il rinnovo' : 'Crea e invia l\u2019invito';
+}
+
+/** Dal gestionale o dal pulsante Rinnova di una pratica firmata. */
+function apriRinnovo(contrattoId){
+  const k = (ANAG.contratti || []).find(x => x.id === contrattoId);
+  if(!k) return mostra('Contratto non trovato fra quelli in vigore');
+  if(k.stato === 'rinnovato') return mostra('Questo contratto \u00e8 gi\u00e0 stato rinnovato da ' + (k.rinnovatoDa || 'un\u2019altra pratica'));
+  setModo('rinnovo');
+  document.getElementById('n-contratto').value = contrattoId;
+  contrattoScelto();
+  document.getElementById('box-nuovo').scrollIntoView({behavior:'smooth', block:'start'});
+}
+
+/** Rinnova a partire da una pratica firmata: si cerca la sua riga di contratto. */
+function rinnovaPratica(rif){
+  const k = (ANAG.contratti || []).find(x => x.praticaRif === rif);
+  if(!k) return mostra('La riga di contratto di ' + rif + ' non c\u2019\u00e8: prova con Riallinea anagrafiche');
+  apriRinnovo(k.id);
+}
+
+/**
+ * Precompila il modulo dal contratto in vigore.
+ * Se il contratto nasce da una pratica digitale, le condizioni si leggono da
+ * lì (articoli aggiuntivi compresi); altrimenti dalla riga in anagrafica.
+ */
+async function contrattoScelto(){
+  const id = V('n-contratto');
+  const info = document.getElementById('rinnovo-info');
+  const k = (ANAG.contratti || []).find(x => x.id === id);
+  if(!k){ info.classList.add('hidden'); return; }
+
+  // Proprietario e immobile
+  document.getElementById('n-owner').value = k.ownerId || '';
+  ownerScelto();
+  document.getElementById('n-prop').value = (k.propIds || [])[0] || '';
+  document.getElementById('n-struttura').value = nomePropAnag((k.propIds || [])[0]) || '';
+  const o = ANAG.proprietari.find(x => x.id === k.ownerId);
+  document.getElementById('n-email').value = (o && o.email) || '';
+
+  // Condizioni di partenza
+  let c = {
+    perc: k.perc, iva: k.iva, ritenuta: k.ritenuta, durata: k.durata, preavviso: k.preavviso,
+    soglia: k.soglia, extra: k.extra, verde: k.verde, piscina: k.piscina,
+    scadenzaFissa: k.scadenzaFissa, articoli: k.articoliAggiuntivi || [],
+  };
+  if(k.praticaRif){
+    try{
+      const d = await api('/' + k.praticaRif);
+      const pc = d.ok && d.pratica && d.pratica.condizioni;
+      if(pc){
+        const num = (v, def) => { const m = String(v == null ? '' : v).replace(',', '.').match(/[\d.]+/); return m ? +m[0] : def; };
+        c = {
+          perc: pc.compensoPerc != null ? pc.compensoPerc : c.perc,
+          iva: pc.regimeIvaCodice || c.iva,
+          ritenuta: pc.ritenuta !== undefined ? pc.ritenuta : c.ritenuta,
+          durata: pc.durataAnni || c.durata,
+          preavviso: num(pc.preavvisoRecesso, c.preavviso),
+          soglia: num(pc.sogliaSpesa, c.soglia),
+          extra: pc.pattuizioni != null ? pc.pattuizioni : c.extra,
+          verde: !!pc.verde, piscina: !!pc.piscina,
+          scadenzaFissa: pc.scadenzaFissa || null,
+          articoli: pc.articoliAggiuntivi || [],
+        };
+      }
+    }catch(e){ /* si resta sui dati della riga */ }
+  }
+
+  if(c.perc != null) document.getElementById('n-perc').value = c.perc;
+  document.getElementById('n-iva').value = c.iva === 'esclusa' ? 'esclusa' : 'inclusa';
+  document.getElementById('n-soggetto').value = c.ritenuta === false ? 'azienda' : 'persona_fisica';
+  soggettoCambiato();
+  document.getElementById('n-durata').value = c.durata || 1;
+  document.getElementById('n-preavviso').value = c.preavviso || 6;
+  document.getElementById('n-soglia').value = c.soglia != null ? c.soglia : 50;
+  document.getElementById('n-extra').value = c.extra || '';
+  document.getElementById('n-verde').checked = !!c.verde;
+  document.getElementById('n-piscina').checked = !!c.piscina;
+  // Una scadenza fissa del contratto vecchio è già passata o sta per passare:
+  // si propone la modalità, la data va scelta di nuovo.
+  document.getElementById('n-tipo-durata').value = c.scadenzaFissa ? 'data' : 'anni';
+  document.getElementById('n-scadenza').value = '';
+  durataCambiata();
+  articoli = (c.articoli || []).map(a => ({titolo: a.titolo || '', testo: a.testo || '', vessatoria: !!a.vessatoria}));
+  disegnaArticoli();
+
+  info.innerHTML = '<b>Rinnovo di:</b> ' + esc(nomeOwnerAnag(k.ownerId)) + ' \u2014 '
+    + esc((k.propIds || []).map(nomePropAnag).filter(Boolean).join(', '))
+    + '<br>Contratto ' + (k.praticaRif ? 'digitale ' + esc(k.praticaRif) : 'cartaceo')
+    + (k.data ? ' del ' + dataBreve(k.data) : '')
+    + ' \u00b7 ' + esc(String(k.perc)) + '% ' + (k.iva === 'esclusa' ? '+ IVA' : 'IVA inclusa')
+    + ((k.propIds || []).length > 1
+      ? '<br><span style="color:#8a5c05">Il contratto copre ' + k.propIds.length
+        + ' immobili: si rinnova solo quello scelto qui sotto, gli altri restano sul contratto attuale.</span>'
+      : '')
+    + '<br><span style="color:var(--text-dim)">Fino alla firma non cambia niente. Alla firma questo contratto passa in archivio come \u201crinnovato\u201d e il nuovo diventa quello in vigore.</span>';
+  info.classList.remove('hidden');
+
+  // Con più immobili sullo stesso contratto si sceglie quale rinnovare.
+  const sel = document.getElementById('n-prop');
+  if((k.propIds || []).length > 1){
+    sel.disabled = false;
+    sel.innerHTML = k.propIds.map(id => `<option value="${esc(id)}">${esc(nomePropAnag(id) || id)}</option>`).join('');
+  }
+}
+
+function durataCambiata(){
+  const aData = V('n-tipo-durata') === 'data';
+  document.getElementById('lbl-scadenza').classList.toggle('hidden', !aData);
+  document.getElementById('lbl-durata').classList.toggle('hidden', aData);
+}
+
+/* ── articoli aggiuntivi ───────────────────────────────────────── */
+
+function aggiungiArticolo(){
+  leggiArticoli(true);
+  articoli.push({titolo:'', testo:'', vessatoria:true});
+  disegnaArticoli();
+  const box = document.querySelectorAll('#n-articoli .art');
+  if(box.length) box[box.length-1].querySelector('input[type=text]').focus();
+}
+
+function togliArticolo(i){
+  leggiArticoli(true);
+  articoli.splice(i, 1);
+  disegnaArticoli();
+}
+
+/** Ridisegna l'elenco; i valori correnti vanno letti prima, con leggiArticoli(true). */
+function disegnaArticoli(){
+  document.getElementById('n-articoli').innerHTML = articoli.map((a, i) => `
+    <div class="art" data-i="${i}">
+      <div class="art-top"><span>Articolo aggiuntivo ${i + 1}</span>
+        <button type="button" onclick="togliArticolo(${i})">Rimuovi</button></div>
+      <label><span>Titolo *</span>
+        <input type="text" data-k="titolo" value="${esc(a.titolo)}"
+          placeholder="es. Vendita dell\u2019Immobile"></label>
+      <label><span>Testo *</span>
+        <textarea data-k="testo" rows="5" placeholder="Il testo dell\u2019articolo, cos\u00ec come deve comparire nel contratto">${esc(a.testo)}</textarea></label>
+      <label class="check" style="margin-bottom:0"><input type="checkbox" data-k="vessatoria"${a.vessatoria ? ' checked' : ''}>
+        <span>Da approvare con la seconda firma (artt. 1341-1342 c.c.)</span></label>
+    </div>`).join('');
+}
+
+/**
+ * Legge gli articoli dal modulo. Con `aggiorna` riscrive lo stato interno,
+ * altrimenti restituisce solo quelli con un testo, pronti per il server.
+ */
+function leggiArticoli(aggiorna){
+  const letti = [...document.querySelectorAll('#n-articoli .art')].map(box => ({
+    titolo: box.querySelector('[data-k="titolo"]').value.trim(),
+    testo: box.querySelector('[data-k="testo"]').value.trim(),
+    vessatoria: box.querySelector('[data-k="vessatoria"]').checked,
+  }));
+  if(aggiorna){ articoli = letti; return letti; }
+  return letti.filter(a => a.testo);
+}
+
+function azzeraModulo(){
+  ['n-email','n-struttura','n-extra','n-scadenza'].forEach(id => { document.getElementById(id).value = ''; });
+  ['n-verde','n-piscina'].forEach(id => { document.getElementById(id).checked = false; });
+  document.getElementById('n-tipo-durata').value = 'anni';
+  document.getElementById('n-durata').value = 1;
+  durataCambiata();
+  document.getElementById('n-owner').value = '';
+  document.getElementById('n-prop').value = '';
+  articoli = []; disegnaArticoli();
+  setModo('nuovo');
+  riempiImmobili();
 }
 
 async function rigenera(rif){
@@ -919,6 +1220,11 @@ async function elimina(rif){
   if(p.coprops && p.coprops.length)
     voci.push('i co-proprietari aggiunti da questa pratica: ' + p.coprops.join(', '));
   if(p.immobile && p.immobile.eliminabile) voci.push('l’immobile “' + p.immobile.nome + '”');
+  const ripristino = p.ripristino
+    ? '\n\nIl contratto rinnovato da questa pratica ('
+      + (p.ripristino.praticaRif || ('del ' + dataBreve(p.ripristino.data)))
+      + ') torna quello in vigore.'
+    : '';
   if(p.proprietario && p.proprietario.eliminabile)
     voci.push('il proprietario “' + p.proprietario.nome + '”');
 
@@ -932,7 +1238,7 @@ async function elimina(rif){
   if(tenuti.length) testo += '\n\nRestano invece:\n· ' + tenuti.join('\n· ');
   if(!p.immobile && !p.proprietario)
     testo += '\n\nProprietario e immobile non vengono toccati: erano già in anagrafica prima di questa pratica.';
-  testo += '\n\nL’operazione non si può annullare.';
+  testo += ripristino + '\n\nL’operazione non si può annullare.';
 
   if(p.stato === 'firmata'){
     testo = '⚠ Questa pratica è FIRMATA: sta per cancellare un contratto sottoscritto '
