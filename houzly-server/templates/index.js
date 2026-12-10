@@ -18,6 +18,9 @@
  *       sul compenso, art. 8 sdoppiato (persona fisica con ritenuta 21% /
  *       soggetto d'impresa che fattura in proprio), art. 20 pattuizioni
  *       particolari con clausola di prevalenza. Campi anagrafici separati.
+ * 2.0 → rinnovi: premessa g) che richiama il contratto rinnovato, art. 4.1 a
+ *       scadenza fissa senza rinnovo tacito, articoli aggiuntivi numerati
+ *       nell'art. 20, ognuno con l'eventuale approvazione specifica.
  */
 
 const v15 = require('./mandato-v1.5');
@@ -25,6 +28,7 @@ const v16 = require('./mandato-v1.6');
 const v17 = require('./mandato-v1.7');
 const v18 = require('./mandato-v1.8');
 const v19 = require('./mandato-v1.9');
+const v20 = require('./mandato-v2.0');
 
 const TEMPLATES = {
   '1.5': v15,
@@ -32,9 +36,10 @@ const TEMPLATES = {
   '1.7': v17,
   '1.8': v18,
   '1.9': v19,
+  '2.0': v20,
 };
 
-const VERSIONE_ATTIVA = '1.9';
+const VERSIONE_ATTIVA = '2.0';
 
 function getTemplate(versione = VERSIONE_ATTIVA) {
   const t = TEMPLATES[versione];
