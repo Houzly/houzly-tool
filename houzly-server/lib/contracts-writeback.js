@@ -446,15 +446,105 @@ async function applicaWriteBack(getDb, caso) {
     .filter((c) => c.nome || c.cognome);
   esito.coprops = coprops.length;
 
-  esito.contrattoId = await scriviRigaContratto(col, caso, ownerId, propertyId, coprops);
+  if (caso.rinnovo) {
+    const r = await rinnovaRigaContratto(col, caso, ownerId, propertyId, coprops);
+    esito.contrattoId = r.contrattoId;
+    esito.rinnovo = r;
+  } else {
+    esito.contrattoId = await scriviRigaContratto(col, caso, ownerId, propertyId, coprops);
+  }
   esito.copropsAggiunti = await scriviCopropsProprietario(col, ownerId, coprops);
   esito.copropsNuovi = esito.copropsAggiunti.length;
 
-  if (caso.rinnovo) {
-    esito.rinnovo = await chiudiContrattoRinnovato(col, caso, propertyId, esito.contrattoId);
+  return esito;
+}
+
+/* Campi di una riga di contratto che descrivono UNA versione: sono quelli che
+ * finiscono nello storico quando un rinnovo la sostituisce. Restano fuori
+ * l'identità della riga e lo storico stesso. */
+const FUORI_DALLA_VERSIONE = ['id', 'storico', 'created'];
+
+function versioneDi(riga) {
+  const v = {};
+  for (const [k, val] of Object.entries(riga || {})) {
+    if (!FUORI_DALLA_VERSIONE.includes(k)) v[k] = val;
+  }
+  return v;
+}
+
+/**
+ * Rinnovo firmato: la riga del contratto è UNA e si aggiorna.
+ *
+ * Nella sezione Contratti ogni immobile ha la sua riga, quella del contratto
+ * in vigore. Un rinnovo non ne aggiunge un'altra: sposta la versione attuale
+ * nello `storico` della riga (con il riferimento di chi l'ha sostituita) e ci
+ * scrive sopra le condizioni nuove. Così il pulsante Rinnova resta sempre lì,
+ * anno dopo anno, e le versioni precedenti restano consultabili.
+ *
+ * Eccezione: un contratto vecchio che copre più immobili. Rinnovandone uno,
+ * quell'immobile esce dalla riga vecchia — che per gli altri resta in vigore —
+ * e prende una riga sua.
+ *
+ * Si può ripetere senza danni: se la riga porta già il riferimento di questo
+ * rinnovo si aggiornano i campi, senza archiviare una seconda volta.
+ */
+async function rinnovaRigaContratto(col, caso, ownerId, propertyId, coprops) {
+  const rif = testo(caso.riferimento);
+  const idVecchio = caso.rinnovo && caso.rinnovo.contrattoId;
+  const campi = { ...rigaContratto(caso, ownerId, propertyId, coprops), rinnova: null };
+  const ora = new Date().toISOString();
+
+  const stato = await col.findOne({ _id: DOC_STATO }, { projection: { contratti: 1 } });
+  const contratti = stato?.contratti || [];
+
+  // Già passato di qui (write-back rilanciato): si aggiornano solo i campi.
+  const gia = contratti.find((k) => k.pratica_rif && k.pratica_rif === rif);
+  if (gia) {
+    await aggiornaElemento(col, 'contratti', gia.id, { ...campi, rinnova: gia.rinnova || null, updated: ora });
+    return { modo: 'gia', contrattoId: gia.id, giaFatto: true };
   }
 
-  return esito;
+  const vecchio = contratti.find((k) => k.id === idVecchio);
+  if (!vecchio) {
+    // Il contratto da rinnovare è stato cancellato nel frattempo: si scrive
+    // una riga nuova, come per un contratto qualsiasi.
+    return { modo: 'nuova', contrattoId: await scriviRigaContratto(col, caso, ownerId, propertyId, coprops) };
+  }
+
+  const props = vecchio.prop_ids || [];
+  if (propertyId && props.length > 1 && props.includes(propertyId)) {
+    await aggiornaElemento(col, 'contratti', vecchio.id, {
+      prop_ids: props.filter((p) => p !== propertyId),
+      prop_rinnovate: [...(vecchio.prop_rinnovate || []), { prop_id: propertyId, da: rif, il: ora }],
+      updated: ora,
+    });
+    const id = nuovoId();
+    await col.updateOne(
+      { _id: DOC_STATO },
+      { $push: { contratti: { id, ...campi, rinnova: vecchio.id, created: ora, updated: ora } } }
+    );
+    return { modo: 'immobile', contrattoId: id, daContratto: vecchio.id };
+  }
+
+  const storico = [
+    ...(vecchio.storico || []),
+    { ...versioneDi(vecchio), archiviato_il: ora, sostituito_da: rif },
+  ];
+  await aggiornaElemento(col, 'contratti', vecchio.id, { ...campi, storico, rinnovato_il: ora, updated: ora });
+  return { modo: 'aggiornata', contrattoId: vecchio.id, versioniPrecedenti: storico.length };
+}
+
+/**
+ * Riga aggiornata da questo rinnovo, con la versione da rimettere al suo
+ * posto se il rinnovo viene eliminato.
+ */
+function rigaAggiornataDa(stato, rif) {
+  for (const k of stato.contratti || []) {
+    const st = k.storico || [];
+    const ultima = st[st.length - 1];
+    if (k.pratica_rif === rif && ultima && ultima.sostituito_da === rif) return { riga: k, versione: ultima };
+  }
+  return null;
 }
 
 /* ------------------------------------------------------------------ *
@@ -462,62 +552,32 @@ async function applicaWriteBack(getDb, caso) {
  * ------------------------------------------------------------------ */
 
 /**
- * Alla firma di un rinnovo, il contratto precedente esce di scena.
- *
- * Due casi, perché un contratto vecchio può coprire più immobili:
- * - copriva solo l'immobile rinnovato → la riga passa a stato "rinnovato" e
- *   resta in archivio, consultabile, con il riferimento di chi l'ha
- *   sostituita;
- * - copriva anche altri immobili → si toglie solo l'immobile rinnovato dalla
- *   riga vecchia, che per gli altri resta in vigore.
- *
- * Le informazioni per tornare indietro restano sulla riga vecchia
- * (`stato_prima_rinnovo`, `prop_rinnovate`): se la pratica di rinnovo viene
- * eliminata, `ripristinaContrattoRinnovato()` rimette tutto com'era.
- * Si può ripetere senza danni: un secondo giro trova il lavoro già fatto.
+ * Annulla quello che un rinnovo ha fatto alle righe di contratto: rimette la
+ * versione precedente sulla riga aggiornata, oppure — per i rinnovi firmati
+ * con la prima versione del modulo, che scriveva una riga nuova — riporta in
+ * vigore la riga marcata "rinnovato" e restituisce gli immobili tolti.
  */
-async function chiudiContrattoRinnovato(col, caso, propertyId, nuovoContrattoId) {
-  const idVecchio = caso.rinnovo && caso.rinnovo.contrattoId;
-  if (!idVecchio || idVecchio === nuovoContrattoId) return { modo: 'nessuno' };
-
-  const stato = await col.findOne({ _id: DOC_STATO }, { projection: { contratti: 1 } });
-  const vecchio = (stato?.contratti || []).find((k) => k.id === idVecchio);
-  if (!vecchio) return { modo: 'non_trovato', contrattoId: idVecchio };
-
-  const rif = testo(caso.riferimento);
-  if (vecchio.rinnovato_da === rif) return { modo: 'stato', contrattoId: idVecchio, giaFatto: true };
-  if ((vecchio.prop_rinnovate || []).some((x) => x.da === rif)) {
-    return { modo: 'immobile', contrattoId: idVecchio, giaFatto: true };
-  }
-
-  const props = vecchio.prop_ids || [];
-  const ora = new Date().toISOString();
-
-  if (propertyId && props.length > 1 && props.includes(propertyId)) {
-    await aggiornaElemento(col, 'contratti', idVecchio, {
-      prop_ids: props.filter((p) => p !== propertyId),
-      prop_rinnovate: [...(vecchio.prop_rinnovate || []), { prop_id: propertyId, da: rif, il: ora }],
-      updated: ora,
-    });
-    return { modo: 'immobile', contrattoId: idVecchio };
-  }
-
-  await aggiornaElemento(col, 'contratti', idVecchio, {
-    stato_prima_rinnovo: vecchio.stato || 'firmato',
-    stato: 'rinnovato',
-    rinnovato_da: rif,
-    rinnovato_il: ora,
-    updated: ora,
-  });
-  return { modo: 'stato', contrattoId: idVecchio };
-}
-
-/** Annulla quello che `chiudiContrattoRinnovato()` ha fatto per questa pratica. */
 async function ripristinaContrattoRinnovato(col, caso) {
   const rif = testo(caso.riferimento);
   if (!rif) return false;
   const stato = await col.findOne({ _id: DOC_STATO }, { projection: { contratti: 1 } });
   let fatto = false;
+
+  // Rinnovo che ha aggiornato la riga: si rimette la versione precedente.
+  // Ogni campo che la versione vecchia non aveva torna vuoto, altrimenti
+  // resterebbero addosso al contratto ripristinato condizioni del rinnovo.
+  const agg = rigaAggiornataDa(stato || {}, rif);
+  if (agg) {
+    const { archiviato_il, sostituito_da, ...versione } = agg.versione;
+    const campi = {};
+    const chiavi = new Set([...Object.keys(versioneDi(agg.riga)), ...Object.keys(versione)]);
+    for (const k of chiavi) campi[k] = versione[k] !== undefined ? versione[k] : null;
+    campi.storico = (agg.riga.storico || []).slice(0, -1);
+    campi.updated = new Date().toISOString();
+    await aggiornaElemento(col, 'contratti', agg.riga.id, campi);
+    fatto = true;
+  }
+
   for (const k of stato?.contratti || []) {
     if (k.rinnovato_da === rif) {
       await aggiornaElemento(col, 'contratti', k.id, {
@@ -814,13 +874,20 @@ async function anteprimaEliminazione(getDb, caso) {
     coprops: (wb.copropsAggiunti || []).map((c) => c.nome || c.cf),
     // Contratto che questo rinnovo aveva sostituito: torna in vigore.
     ripristino: (() => {
+      const agg = rigaAggiornataDa(stato, caso.riferimento);
+      if (agg) return { id: agg.riga.id, praticaRif: agg.versione.pratica_rif || null, data: agg.versione.data || null };
       const k = contrattoRinnovatoDa(stato, caso.riferimento);
       return k ? { id: k.id, praticaRif: k.pratica_rif || null, data: k.data || null } : null;
     })(),
   };
+  // La riga aggiornata da un rinnovo non sparisce: torna alla versione prima.
+  if (rigaAggiornataDa(stato, caso.riferimento)) esito.rigaContratto = null;
 
-  // Escludendo `contratti`: la riga di questa pratica sparisce comunque.
-  const senzaContratti = { escludi: ['contratti'] };
+  // Si esclude solo la riga di QUESTA pratica, che sparisce comunque. Le
+  // altre contano: se un rinnovo usa ancora proprietario e immobile, non si
+  // tolgono eliminando la pratica originale.
+  const statoUsi = { ...stato, contratti: contratti.filter((k) => k.pratica_rif !== caso.riferimento) };
+  const senzaContratti = {};
 
   /* Due prove indipendenti che una scheda l'ha creata questa pratica: il
    * resoconto del write-back e la firma sulla scheda stessa. Basta una.
@@ -830,7 +897,7 @@ async function anteprimaEliminazione(getDb, caso) {
 
   const propTrovata = (stato.proprieta || []).find((x) => x.id === wb.propertyId);
   if ((wb.propCreata || creataDaQui(propTrovata)) && wb.propertyId) {
-    const usi = usatoAltrove(stato, wb.propertyId, senzaContratti);
+    const usi = usatoAltrove(statoUsi, wb.propertyId, senzaContratti);
     esito.immobile = propTrovata
       ? {
         id: propTrovata.id,
@@ -846,7 +913,7 @@ async function anteprimaEliminazione(getDb, caso) {
     const o = ownerTrovato;
     // L'immobile di questa pratica punta al proprietario: non conta come uso
     // esterno, perché sta per essere rimosso anche lui.
-    const usi = usatoAltrove(stato, wb.ownerId, senzaContratti)
+    const usi = usatoAltrove(statoUsi, wb.ownerId, senzaContratti)
       .filter((d) => !(esito.immobile?.eliminabile && d.startsWith('proprieta[')));
     esito.proprietario = o
       ? {
