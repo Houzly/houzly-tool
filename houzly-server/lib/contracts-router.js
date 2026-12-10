@@ -1269,8 +1269,9 @@ function createContractsPublicRouter(deps) {
         if (casoFirmato.rinnovo) {
           await segnaPraticaRinnovata(getDb, casoFirmato);
           await store.pushAudit(getDb, { _id: caso._id }, store.eventoAudit(
-            `Rinnovo: contratto precedente ${writeBack.rinnovo && writeBack.rinnovo.modo === 'immobile'
-              ? 'aggiornato (immobile tolto dal contratto vecchio)' : 'archiviato come rinnovato'}`, req));
+            `Rinnovo: ${writeBack.rinnovo && writeBack.rinnovo.modo === 'immobile'
+              ? 'immobile spostato su una riga di contratto sua (il contratto vecchio copre altri immobili)'
+              : 'riga del contratto aggiornata, versione precedente conservata nello storico'}`, req));
         }
         console.log(`[sign/firma] write-back ${caso.riferimento} → owner ${writeBack.ownerId}, prop ${writeBack.propertyId}`);
       } catch (err) {
