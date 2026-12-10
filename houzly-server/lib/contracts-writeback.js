@@ -376,7 +376,15 @@ async function applicaWriteBack(getDb, caso) {
     }
   }
 
+  // Prima di aggiornare una scheda che esisteva già se ne conservano i valori
+  // che cambiano: eliminando la pratica si rimettono com'erano. Senza, una
+  // pratica di prova firmata su un proprietario vero lascerebbe i suoi dati
+  // sovrascritti anche dopo l'eliminazione.
+  esito.precedenti = {};
+
   if (ownerId) {
+    const prima = proprietari.find((o) => o.id === ownerId) || {};
+    esito.precedenti.proprietario = { id: ownerId, campi: valoriPrecedenti(prima, campiOwner) };
     await aggiornaElemento(col, 'proprietari', ownerId, campiOwner);
   } else {
     ownerId = nuovoId();
@@ -410,6 +418,19 @@ async function applicaWriteBack(getDb, caso) {
   }
 
   if (propertyId) {
+    const prima = proprieta.find((p) => p.id === propertyId) || {};
+    // Una proprietà che esisteva già non cambia nome né proprietario per
+    // effetto di un contratto. Il nome è quello con cui la si riconosce in
+    // tutto il gestionale (e nella sincronizzazione), e spostarla su un
+    // altro proprietario porterebbe con sé prenotazioni, CU e DAC7 di un
+    // altro. Se il contratto indica un proprietario diverso lo si segnala.
+    delete campiImm.nome;
+    if (prima.proprietario_id && prima.proprietario_id !== ownerId) {
+      delete campiImm.proprietario_id;
+      esito.avvisi = [...(esito.avvisi || []),
+        `l'immobile "${prima.nome || propertyId}" appartiene a un altro proprietario: non è stato spostato`];
+    }
+    esito.precedenti.proprieta = { id: propertyId, campi: valoriPrecedenti(prima, campiImm) };
     await aggiornaElemento(col, 'proprieta', propertyId, campiImm);
   } else {
     propertyId = nuovoId();
@@ -737,6 +758,17 @@ async function datiRinnovo(getDb, contrattoId, { propertyId, tipoSoggetto } = {}
   };
 }
 
+/** I valori che una scheda aveva, per i campi che stanno per cambiare. */
+function valoriPrecedenti(prima, campi) {
+  const out = {};
+  for (const k of Object.keys(campi)) {
+    if (JSON.stringify(prima[k]) !== JSON.stringify(campi[k])) {
+      out[k] = prima[k] === undefined ? null : prima[k];
+    }
+  }
+  return out;
+}
+
 /** Condizioni del contratto nel formato numerico che usa il gestionale. */
 function rigaContratto(caso, ownerId, propertyId, coprops) {
   const c = caso.condizioni || {};
@@ -942,6 +974,18 @@ async function eliminaScritture(getDb, caso) {
   // Prima di togliere la riga del rinnovo, rimette in vigore quella che aveva
   // sostituito: altrimenti l'immobile resterebbe senza alcun contratto.
   fatto.ripristinato = await ripristinaContrattoRinnovato(col, caso);
+
+  // Schede che esistevano già: tornano ai valori che avevano prima della firma.
+  fatto.schedeRipristinate = [];
+  const prec = wb.precedenti || {};
+  if (prec.proprieta && !wb.propCreata && Object.keys(prec.proprieta.campi || {}).length) {
+    await aggiornaElemento(col, 'proprieta', prec.proprieta.id, prec.proprieta.campi);
+    fatto.schedeRipristinate.push('immobile');
+  }
+  if (prec.proprietario && !wb.ownerCreato && Object.keys(prec.proprietario.campi || {}).length) {
+    await aggiornaElemento(col, 'proprietari', prec.proprietario.id, prec.proprietario.campi);
+    fatto.schedeRipristinate.push('proprietario');
+  }
 
   if (piano.rigaContratto) {
     await col.updateOne(
