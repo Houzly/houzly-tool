@@ -14587,6 +14587,7 @@ function renderContratti(){
         +(c.pratica_rif?'<br><span style="font-size:10.5px;color:var(--green)">\u2714 firmato digitalmente \u00b7 '+escHtml(c.pratica_rif)+'</span>':'')
         +(c.rinnova?'<br><span style="font-size:10.5px;color:#1c6ea3">\u21bb rinnovo del contratto precedente</span>':'')
         +(rinnovato?'<br><span style="font-size:10.5px;color:var(--text-light)">archiviato \u00b7 rinnovato da '+escHtml(c.rinnovato_da||'una pratica successiva')+'</span>':'')
+        +ctrStoricoHtml(c)
         +(inVigore&&!rinnovato?'<br><span style="font-size:10.5px;color:var(--green);font-weight:600">\u25cf in vigore</span>':'')
         +(c.testo_override?'<br><span style="font-size:10.5px;color:#5b21b6">\u270e testo personalizzato</span>':'')+'</td>'
       +'<td>'+nProps+' immobil'+(nProps===1?'e':'i')+((c.coprops&&c.coprops.length)?'<br><span style="font-size:10.5px;color:var(--text-light)">+'+c.coprops.length+' co-intestatar'+(c.coprops.length===1?'io':'i')+'</span>':'')+'</td>'
@@ -14602,6 +14603,22 @@ function renderContratti(){
       +'</td>'
     +'</tr>';
   }).join('');
+}
+// Versioni precedenti di un contratto rinnovato: la riga resta una sola e
+// tiene lo storico. Le versioni digitali si aprono dal loro PDF firmato,
+// quelle cartacee si indicano con la data.
+function ctrStoricoHtml(c){
+  var st=c.storico||[];
+  if(!st.length)return '';
+  var voci=st.slice().reverse().map(function(v){
+    var quando=v.data?dateIt(v.data):'';
+    if(v.pratica_rif) return '<a href="#" onclick="ctrApriPdfRif(\''+escHtml(v.pratica_rif)+'\');return false" style="color:#1c6ea3">'+escHtml(v.pratica_rif)+(quando?' ('+quando+')':'')+'</a>';
+    return 'cartaceo'+(quando?' del '+quando:'');
+  }).join(', ');
+  return '<br><span style="font-size:10.5px;color:#1c6ea3">\u21bb rinnovato '+st.length+(st.length===1?' volta':' volte')+' \u00b7 versioni precedenti: '+voci+'</span>';
+}
+function ctrApriPdfRif(rif){
+  window.open('/api/contracts/'+encodeURIComponent(rif)+'/pdf?pin='+encodeURIComponent(getAdminPin()),'_blank');
 }
 // Il rinnovo si crea nel modulo Contratti, che riparte da questo contratto:
 // stesse anagrafiche, condizioni modificabili, link di firma al proprietario.
