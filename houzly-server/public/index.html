@@ -2029,6 +2029,7 @@ input.row-cb{width:16px;height:16px;cursor:pointer;accent-color:var(--blue)}
           <div class="field" style="margin:0"><label style="font-size:11px">% Compenso Houzly <span style="font-weight:400;color:var(--text-light)">(da contratto)</span></label><input type="number" id="prop-houzly-perc" step="0.1" min="0" max="50" placeholder="—" readonly style="background:var(--surface2);color:var(--text-mid);cursor:not-allowed"><div class="field-hint" style="font-size:10px">Si imposta nel contratto dell'immobile</div></div>
           <div class="field" style="margin:0"><label style="font-size:11px">IVA 22% <span style="font-weight:400;color:var(--text-light)">(da contratto)</span></label><select id="prop-iva22-override" disabled style="background:var(--surface2);color:var(--text-mid);cursor:not-allowed"><option value="">—</option><option value="1">Sì — fattura con IVA</option><option value="0">No — IVA inclusa</option></select></div>
         </div>
+        <button type="button" class="btn btn-sm btn-ghost" id="prop-comm-sblocca" onclick="propSbloccaCompenso()" style="margin-top:8px;font-size:11px">✎ Correggi a mano compenso e IVA</button>
         <div id="prop-comm-preview" style="margin-top:10px;padding:8px 12px;background:var(--surface2);border-radius:8px;font-size:11.5px;color:var(--text-mid);display:none"></div>
       </div>
       <div class="toggle-row">
@@ -5285,6 +5286,7 @@ function openModalProprieta(){
   document.getElementById('prop-cin').value='';
   var _psn=document.getElementById('prop-smoobu-nome');if(_psn)_psn.value='';
   var _pfE=document.getElementById('prop-pulizia-fissa');if(_pfE)_pfE.value=''; // v133
+  propBloccaCompenso();
   // Reset campi catastali + indirizzo strutturato + codice comune + commissione override
   ['prop-cat-comune','prop-cat-foglio','prop-cat-part','prop-cat-sub','prop-cat-cat','prop-codice-comune','prop-tipo-via','prop-via-nome','prop-n-civico','prop-scala','prop-interno','prop-houzly-perc','prop-iva22-override'].forEach(function(id){
     var el=document.getElementById(id);if(el)el.value='';
@@ -5294,6 +5296,25 @@ function openModalProprieta(){
   var elPO=document.getElementById('prop-pulizie-owner');if(elPO)elPO.checked=false;
   var elTT2=document.getElementById('prop-tassa-trattenuta');if(elTT2)elTT2.checked=false;
   openModal('modal-proprieta');
+}
+// Compenso e IVA dell'immobile li fissa il contratto. Questa è la via per
+// riparare un errore (per esempio un contratto di prova legato alla casa
+// sbagliata): si sbloccano i due campi per questa sola modifica.
+var _propCommSbloccato=false;
+function propBloccaCompenso(){
+  _propCommSbloccato=false;
+  var p=document.getElementById('prop-houzly-perc'), i=document.getElementById('prop-iva22-override');
+  if(p){p.readOnly=true;p.style.background='var(--surface2)';p.style.cursor='not-allowed';}
+  if(i){i.disabled=true;i.style.background='var(--surface2)';i.style.cursor='not-allowed';}
+  var b=document.getElementById('prop-comm-sblocca');if(b)b.style.display='';
+}
+function propSbloccaCompenso(){
+  if(!confirm('Compenso e IVA dell\u2019immobile si impostano dal contratto.\n\nSbloccarli solo per correggere un errore? Lasciando vuoto il compenso, l\u2019immobile eredita quello del proprietario.'))return;
+  _propCommSbloccato=true;
+  var p=document.getElementById('prop-houzly-perc'), i=document.getElementById('prop-iva22-override');
+  if(p){p.readOnly=false;p.style.background='';p.style.cursor='';}
+  if(i){i.disabled=false;i.style.background='';i.style.cursor='';}
+  var b=document.getElementById('prop-comm-sblocca');if(b)b.style.display='none';
 }
 function saveProprieta(){
   var nome=document.getElementById('prop-nome').value.trim();
@@ -5306,6 +5327,11 @@ function saveProprieta(){
   var _prevProp=(editId2?DB.proprieta.find(function(x){return x.id===editId2;}):null)||{};
   var houzlyPercRaw=(_prevProp.houzly_perc!=null?String(_prevProp.houzly_perc):'');
   var ivaRaw=(_prevProp.iva22_override===true?'1':(_prevProp.iva22_override===false?'0':''));
+  // Correzione a mano sbloccata: valgono i campi del form (vuoto = eredita dal proprietario).
+  if(_propCommSbloccato){
+    houzlyPercRaw=(document.getElementById('prop-houzly-perc')||{value:''}).value.trim();
+    ivaRaw=(document.getElementById('prop-iva22-override')||{value:''}).value;
+  }
   var obj2={
     id:editId2||uid(),
     nome:nome,
@@ -5370,6 +5396,7 @@ function editProp(id){
     setIfExist('prop-scala',p.scala);
     setIfExist('prop-interno',p.interno);
     // Commissione override (v42)
+    propBloccaCompenso();
     setIfExist('prop-houzly-perc',p.houzly_perc!=null?p.houzly_perc:'');
     var ivaSel=document.getElementById('prop-iva22-override');
     if(ivaSel) ivaSel.value=(p.iva22_override===true?'1':(p.iva22_override===false?'0':''));
