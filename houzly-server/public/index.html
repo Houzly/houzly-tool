@@ -13515,12 +13515,14 @@ function renderAdempimenti(){
 }
 
 // ═══════════════════════════════════════════════════════════════════════
-//  FATTURE PORTALI (v116)
+//  FATTURE PORTALI (v116, v120)
 //  Recap mensile delle fatture di commissione che Airbnb e Booking emettono
-//  a Houzly al momento della prenotazione: vanno scaricate dai portali e
-//  consegnate al commercialista entro il 15 del mese successivo.
-//  - Mese di riferimento = data di prenotazione (b.prenotata_il, dalla sync
-//    Smoobu). Le prenotazioni vecchie senza quella data usano il check-in.
+//  a Houzly: vanno scaricate dai portali e consegnate al commercialista entro
+//  il 15 del mese successivo.
+//  - Airbnb: una fattura per prenotazione, mese = data di prenotazione
+//    (b.prenotata_il, dalla sync Smoobu; le vecchie senza data usano il check-in).
+//  - Booking (v120): una fattura al mese per struttura, con le prenotazioni
+//    con check-out nel mese. Spunta salvata come 'bk:<proprietaId>:<YYYY-MM>'.
 //  - Escluse le prenotazioni con incasso diretto dal proprietario (la fattura
 //    del portale va a lui, non a Houzly).
 //  - Spunte salvate in DB.fatture_portali = { idPrenotazione: 'YYYY-MM-DD' }
@@ -13542,18 +13544,6 @@ function fpCommissione(b){
   var c=(b.calc&&b.calc.tot)?b.calc:doCalc(b);
   return r2(c.comm_ota||0);
 }
-function fpElenco(mese){
-  return (DB.prenotazioni||[]).filter(function(b){
-    if(b.canale!=='Airbnb' && b.canale!=='Booking.com') return false;
-    if(b.incasso_diretto) return false;
-    var d=fpDataPren(b);
-    var key=d?d.slice(0,7):(b.checkin||'').slice(0,7);
-    return key===mese;
-  }).sort(function(a,b){
-    var da=fpDataPren(a)||a.checkin||'', db=fpDataPren(b)||b.checkin||'';
-    return da<db?-1:(da>db?1:0);
-  });
-}
 function fpFatte(){ if(!DB.fatture_portali||typeof DB.fatture_portali!=='object') DB.fatture_portali={}; return DB.fatture_portali; }
 function fpScadenza(mese){
   var y=+mese.slice(0,4), m=+mese.slice(5,7);
@@ -13562,26 +13552,72 @@ function fpScadenza(mese){
 }
 function fpSetMese(v){ if(/^\d{4}-\d{2}$/.test(v)){ _fpMese=v; renderAdempPortali(); } }
 function fpToggleMancanti(v){ _fpSoloMancanti=!!v; renderAdempPortali(); }
+// v120: Airbnb = una fattura per prenotazione, mese della data di prenotazione.
+//       Booking = una fattura al mese per struttura con le prenotazioni partite
+//       (check-out) in quel mese: qui una riga per struttura.
+function fpElencoAirbnb(mese){
+  return (DB.prenotazioni||[]).filter(function(b){
+    if(b.canale!=='Airbnb' || b.incasso_diretto) return false;
+    var d=fpDataPren(b);
+    return (d?d.slice(0,7):(b.checkin||'').slice(0,7))===mese;
+  }).sort(function(a,b){
+    var da=fpDataPren(a)||a.checkin||'', db=fpDataPren(b)||b.checkin||'';
+    return da<db?-1:(da>db?1:0);
+  });
+}
+function fpKeyBooking(propId, mese){ return 'bk:'+propId+':'+mese; }
+function fpGruppiBooking(mese){
+  var f=fpFatte(), g={};
+  (DB.prenotazioni||[]).forEach(function(b){
+    if(b.canale!=='Booking.com' || b.incasso_diretto) return;
+    if((b.checkout||'').slice(0,7)!==mese) return;
+    var pid=b.proprieta_id||'?';
+    if(!g[pid]) g[pid]={ prop:pid, key:fpKeyBooking(pid,mese), attive:[], cancellate:[] };
+    (b._sync_cancelled?g[pid].cancellate:g[pid].attive).push(b);
+  });
+  return Object.keys(g).map(function(k){
+    var x=g[k];
+    x.attive.sort(function(a,b){ return (a.checkout||'')<(b.checkout||'')?-1:1; });
+    x.tot=r2(x.attive.reduce(function(s,b){ return s+fpCommissione(b); },0));
+    x.nome=(DB.proprieta.find(function(p){return p.id===x.prop;})||{}).nome||'';
+    // compatibilità v116: se erano state spuntate tutte le singole prenotazioni, la fattura risulta scaricata
+    x.fatta=f[x.key]||((x.attive.length && x.attive.every(function(b){return !!f[b.id];}))?f[x.attive[0].id]:'');
+    return x;
+  }).filter(function(x){ return x.attive.length>0; })
+    .sort(function(a,b){ return a.nome.localeCompare(b.nome,'it'); });
+}
 function fpToggle(id, checked){
   var f=fpFatte();
-  if(checked) f[id]=new Date().toISOString().slice(0,10); else delete f[id];
+  if(checked) f[id]=new Date().toISOString().slice(0,10);
+  else {
+    delete f[id];
+    // v120: togliendo la spunta a una fattura Booking si tolgono anche le vecchie spunte singole
+    var m=/^bk:(.+):(\d{4}-\d{2})$/.exec(id);
+    if(m) fpGruppiBooking(m[2]).forEach(function(x){ if(x.key===id) x.attive.forEach(function(b){ delete f[b.id]; }); });
+  }
   saveDB(); renderAdempPortali();
 }
 function fpSpuntaTutte(canale){
   var mese=_fpMese||fpMeseDefault(), f=fpFatte(), oggi=new Date().toISOString().slice(0,10), n=0;
-  fpElenco(mese).forEach(function(b){ if(b.canale===canale && !f[b.id]){ f[b.id]=oggi; n++; } });
+  if(canale==='Airbnb') fpElencoAirbnb(mese).forEach(function(b){ if(!f[b.id]){ f[b.id]=oggi; n++; } });
+  else fpGruppiBooking(mese).forEach(function(x){ if(!x.fatta){ f[x.key]=oggi; n++; } });
   if(!n){ toast('Niente da spuntare'); return; }
   saveDB(); renderAdempPortali(); toast(n+' fatture '+canale+' segnate come scaricate');
 }
 function fpCsv(){
   var mese=_fpMese||fpMeseDefault(), f=fpFatte();
   var q=function(v){ v=String(v==null?'':v); return /[;"\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v; };
-  var rows=[['Canale','Prenotata il','Codice portale','Codice Smoobu','Struttura','Ospite','Check-in','Check-out','Commissione prevista','Stato','Scaricata il']];
-  fpElenco(mese).forEach(function(b){
-    rows.push([b.canale, fpDataPren(b)||'(n.d.)', fpRef(b), b.ota_num||'', (DB.proprieta.find(function(p){return p.id===b.proprieta_id;})||{}).nome||'',
-      b.ospite_nome||'', b.checkin||'', b.checkout||'', fpCommissione(b).toFixed(2).replace('.',','),
-      b._sync_cancelled?'cancellata':'attiva', f[b.id]||'']);
+  var num=function(n){ return (+n||0).toFixed(2).replace('.',','); };
+  var rows=[['AIRBNB - una fattura per prenotazione (mese di prenotazione '+mese+')'],
+    ['Prenotata il','Codice portale','Codice Smoobu','Struttura','Ospite','Check-in','Check-out','Commissione prevista','Stato','Scaricata il']];
+  fpElencoAirbnb(mese).forEach(function(b){
+    rows.push([fpDataPren(b)||'(n.d.)', fpRef(b), b.ota_num||'', (DB.proprieta.find(function(p){return p.id===b.proprieta_id;})||{}).nome||'',
+      b.ospite_nome||'', b.checkin||'', b.checkout||'', num(fpCommissione(b)), b._sync_cancelled?'cancellata':'attiva', f[b.id]||'']);
   });
+  rows.push([]);
+  rows.push(['BOOKING.COM - una fattura al mese per struttura (check-out nel mese '+mese+')']);
+  rows.push(['Struttura','Prenotazioni','Commissione prevista','Scaricata il']);
+  fpGruppiBooking(mese).forEach(function(x){ rows.push([x.nome, x.attive.length, num(x.tot), x.fatta||'']); });
   var csv='﻿'+rows.map(function(r){return r.map(q).join(';');}).join('\n');
   var a=document.createElement('a');
   a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'}));
@@ -13593,20 +13629,25 @@ function renderAdempPortali(){
   var box=document.getElementById('adem-portali-content'); if(!box) return;
   var mese=_fpMese||fpMeseDefault(); _fpMese=mese;
   var f=fpFatte();
-  var list=fpElenco(mese);
+  var air=fpElencoAirbnb(mese), bk=fpGruppiBooking(mese);
   var mesiIt=['Gennaio','Febbraio','Marzo','Aprile','Maggio','Giugno','Luglio','Agosto','Settembre','Ottobre','Novembre','Dicembre'];
   var nomeMese=mesiIt[+mese.slice(5,7)-1]+' '+mese.slice(0,4);
   var scad=fpScadenza(mese), oggi=new Date(); oggi.setHours(0,0,0,0);
   var giorni=Math.round((scad-oggi)/86400000);
   var scadStr=String(scad.getDate()).padStart(2,'0')+'/'+String(scad.getMonth()+1).padStart(2,'0')+'/'+scad.getFullYear();
-  var tot=list.length, fatte=list.filter(function(b){return !!f[b.id];}).length, manc=tot-fatte;
-  var senzaData=list.filter(function(b){return !fpDataPren(b);}).length;
+  var fatteA=air.filter(function(b){return !!f[b.id];}).length, fatteB=bk.filter(function(x){return !!x.fatta;}).length;
+  var tot=air.length+bk.length, fatte=fatteA+fatteB, manc=tot-fatte;
+  var senzaData=air.filter(function(b){return !fpDataPren(b);}).length;
   var colScad=manc===0?'var(--green,#16a34a)':(giorni<0?'#dc2626':(giorni<=5?'#d97706':'var(--text-mid)'));
   var scadTxt=manc===0?'Tutte scaricate':(giorni<0?'Scaduta da '+(-giorni)+' giorni':(giorni===0?'Scade oggi':'Mancano '+giorni+' giorni'));
+  var th='style="text-align:left;padding:6px 8px;font-size:11px;color:var(--text-light);font-weight:600;border-bottom:1px solid var(--border)"';
+  var thr='style="text-align:right;padding:6px 8px;font-size:11px;color:var(--text-light);font-weight:600;border-bottom:1px solid var(--border)"';
+  var td='style="padding:7px 8px;font-size:12.5px;border-bottom:1px solid var(--border);vertical-align:top"';
+  var tdr='style="padding:7px 8px;font-size:12.5px;border-bottom:1px solid var(--border);vertical-align:top;text-align:right;white-space:nowrap"';
 
   var html='<div class="card" style="margin-bottom:14px">'
     +'<div style="display:flex;flex-wrap:wrap;gap:14px;align-items:flex-end;justify-content:space-between">'
-    +'<div><div style="font-size:12px;color:var(--text-light);margin-bottom:4px">Prenotazioni fatte nel mese di</div>'
+    +'<div><div style="font-size:12px;color:var(--text-light);margin-bottom:4px">Mese</div>'
     +'<input type="month" value="'+mese+'" onchange="fpSetMese(this.value)" style="padding:6px 10px;border:1.5px solid var(--border);border-radius:var(--radius);font-size:13px;background:var(--surface)"></div>'
     +'<div style="text-align:center"><div style="font-size:22px;font-weight:700">'+tot+'</div><div style="font-size:11px;color:var(--text-light)">fatture attese</div></div>'
     +'<div style="text-align:center"><div style="font-size:22px;font-weight:700;color:var(--green,#16a34a)">'+fatte+'</div><div style="font-size:11px;color:var(--text-light)">scaricate</div></div>'
@@ -13619,31 +13660,28 @@ function renderAdempPortali(){
     +'<span style="flex:1"></span>'
     +'<button class="btn btn-outline btn-sm" onclick="fpCsv()">&#8615; Scarica elenco (CSV) per il commercialista</button>'
     +'</div>'
-    +'<div style="font-size:11.5px;color:var(--text-light);line-height:1.6;margin-top:10px">Airbnb e Booking fatturano a Houzly la loro commissione quando arriva la prenotazione. Scarica le fatture dai portali, spunta qui quelle scaricate e consegnale al commercialista entro il 15 del mese dopo. Escluse le prenotazioni con incasso diretto dal proprietario.'
-    +(senzaData?' <strong>'+senzaData+'</strong> prenotazion'+(senzaData===1?'e':'i')+' senza data di prenotazione (import vecchio): messe nel mese del check-in.':'')
+    +'<div style="font-size:11.5px;color:var(--text-light);line-height:1.6;margin-top:10px"><strong>Airbnb</strong>: una fattura per ogni prenotazione fatta nel mese (Account &rarr; Tasse &rarr; Fatture, filtro per data di prenotazione). '
+    +'<strong>Booking</strong>: una fattura al mese per struttura, con le prenotazioni partite nel mese. Consegnale al commercialista entro il 15 del mese dopo. Escluse le prenotazioni con incasso diretto dal proprietario.'
+    +(senzaData?' <strong>'+senzaData+'</strong> prenotazion'+(senzaData===1?'e':'i')+' Airbnb senza data di prenotazione (import vecchio): messe nel mese del check-in.':'')
     +'</div></div>';
 
-  ['Airbnb','Booking.com'].forEach(function(canale){
-    var rows=list.filter(function(b){return b.canale===canale;});
-    var totComm=r2(rows.reduce(function(s,b){return s+(b._sync_cancelled?0:fpCommissione(b));},0));
-    var mancC=rows.filter(function(b){return !f[b.id];}).length;
-    var vis=_fpSoloMancanti?rows.filter(function(b){return !f[b.id];}):rows;
+  // ── Airbnb: una riga per prenotazione ──
+  (function(){
+    var totComm=r2(air.reduce(function(s,b){return s+(b._sync_cancelled?0:fpCommissione(b));},0));
+    var mancC=air.length-fatteA;
+    var vis=_fpSoloMancanti?air.filter(function(b){return !f[b.id];}):air;
     html+='<div class="card" style="margin-bottom:14px">'
       +'<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px">'
-      +'<div class="card-title" style="margin:0">'+canale+' &middot; '+nomeMese+' <span style="font-weight:400;color:var(--text-light);font-size:12px">'+rows.length+' prenotazion'+(rows.length===1?'e':'i')+' &middot; commissioni previste '+eur(totComm)+'</span></div>'
-      +(mancC?'<button class="btn btn-ghost btn-sm" onclick="fpSpuntaTutte(\''+canale+'\')">&#10003; Segna tutte come scaricate</button>':'')
+      +'<div class="card-title" style="margin:0">Airbnb &middot; prenotate a '+nomeMese+' <span style="font-weight:400;color:var(--text-light);font-size:12px">'+air.length+' fattur'+(air.length===1?'a':'e')+' &middot; commissioni previste '+eur(totComm)+'</span></div>'
+      +(mancC?'<button class="btn btn-ghost btn-sm" onclick="fpSpuntaTutte(\'Airbnb\')">&#10003; Segna tutte come scaricate</button>':'')
       +'</div>';
-    if(canale==='Booking.com') html+='<div style="font-size:11.5px;color:var(--text-light);margin-bottom:8px">Se Booking ti manda una sola fattura per il mese, confronta il totale delle commissioni qui sopra con quello della fattura e usa "Segna tutte come scaricate".</div>';
-    if(!rows.length){ html+='<div style="padding:14px;text-align:center;color:var(--text-light);font-size:13px">Nessuna prenotazione '+canale+' in questo mese</div></div>'; return; }
+    if(!air.length){ html+='<div style="padding:14px;text-align:center;color:var(--text-light);font-size:13px">Nessuna prenotazione Airbnb in questo mese</div></div>'; return; }
     if(!vis.length){ html+='<div style="padding:14px;text-align:center;color:var(--text-light);font-size:13px">Tutte scaricate &#10003;</div></div>'; return; }
-    var th='style="text-align:left;padding:6px 8px;font-size:11px;color:var(--text-light);font-weight:600;border-bottom:1px solid var(--border)"';
-    var td='style="padding:7px 8px;font-size:12.5px;border-bottom:1px solid var(--border);vertical-align:top"';
     html+='<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse"><thead><tr>'
-      +'<th '+th+'>Scaricata</th><th '+th+'>Prenotata il</th><th '+th+'>Codice portale</th><th '+th+'>Struttura</th><th '+th+'>Ospite</th><th '+th+'>Soggiorno</th><th style="text-align:right;padding:6px 8px;font-size:11px;color:var(--text-light);font-weight:600;border-bottom:1px solid var(--border)">Commissione</th><th '+th+'>Note</th>'
+      +'<th '+th+'>Scaricata</th><th '+th+'>Prenotata il</th><th '+th+'>Codice portale</th><th '+th+'>Struttura</th><th '+th+'>Ospite</th><th '+th+'>Soggiorno</th><th '+thr+'>Commissione</th><th '+th+'>Note</th>'
       +'</tr></thead><tbody>';
     vis.forEach(function(b){
-      var ok=!!f[b.id], dp=fpDataPren(b);
-      var badges=[];
+      var ok=!!f[b.id], dp=fpDataPren(b), badges=[];
       if(b._sync_cancelled) badges.push('<span class="badge badge-gray">cancellata: scarica anche la fattura di storno</span>');
       if(b.black) badges.push('<span class="badge badge-gray">aggiuntiva</span>');
       if(b.transitorio) badges.push('<span class="badge badge-gray">transitoria</span>');
@@ -13655,12 +13693,46 @@ function renderAdempPortali(){
         +'<td '+td+'>'+nomeProp(b.proprieta_id)+'</td>'
         +'<td '+td+'>'+esc(b.ospite_nome||'')+'</td>'
         +'<td '+td+'>'+dateIt(b.checkin)+' &rarr; '+dateIt(b.checkout)+'</td>'
-        +'<td style="padding:7px 8px;font-size:12.5px;border-bottom:1px solid var(--border);vertical-align:top;text-align:right;white-space:nowrap">'+(b._sync_cancelled?'<s>'+eur(fpCommissione(b))+'</s>':eur(fpCommissione(b)))+'</td>'
+        +'<td '+tdr+'>'+(b._sync_cancelled?'<s>'+eur(fpCommissione(b))+'</s>':eur(fpCommissione(b)))+'</td>'
         +'<td '+td+'>'+badges.join(' ')+'</td>'
         +'</tr>';
     });
     html+='</tbody></table></div></div>';
-  });
+  })();
+
+  // ── Booking: una riga per struttura (fattura mensile) ──
+  (function(){
+    var totComm=r2(bk.reduce(function(s,x){return s+x.tot;},0));
+    var mancC=bk.length-fatteB;
+    var vis=_fpSoloMancanti?bk.filter(function(x){return !x.fatta;}):bk;
+    html+='<div class="card" style="margin-bottom:14px">'
+      +'<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px">'
+      +'<div class="card-title" style="margin:0">Booking.com &middot; partenze di '+nomeMese+' <span style="font-weight:400;color:var(--text-light);font-size:12px">'+bk.length+' fattur'+(bk.length===1?'a':'e')+' (una per struttura) &middot; commissioni previste '+eur(totComm)+'</span></div>'
+      +(mancC?'<button class="btn btn-ghost btn-sm" onclick="fpSpuntaTutte(\'Booking.com\')">&#10003; Segna tutte come scaricate</button>':'')
+      +'</div>'
+      +'<div style="font-size:11.5px;color:var(--text-light);margin-bottom:8px">Confronta il totale di ogni struttura con quello della fattura Booking. Se non coincide di solito c&rsquo;entrano una cancellazione con penale o una prenotazione modificata: apri il dettaglio per vedere le prenotazioni incluse.</div>';
+    if(!bk.length){ html+='<div style="padding:14px;text-align:center;color:var(--text-light);font-size:13px">Nessuna partenza Booking in questo mese</div></div>'; return; }
+    if(!vis.length){ html+='<div style="padding:14px;text-align:center;color:var(--text-light);font-size:13px">Tutte scaricate &#10003;</div></div>'; return; }
+    html+='<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse"><thead><tr>'
+      +'<th '+th+'>Scaricata</th><th '+th+'>Struttura</th><th '+thr+'>Prenotazioni</th><th '+thr+'>Commissione</th><th '+th+'>Dettaglio</th>'
+      +'</tr></thead><tbody>';
+    vis.forEach(function(x){
+      var ok=!!x.fatta;
+      var det='<details><summary style="cursor:pointer;font-size:12px;color:var(--text-mid)">'+x.attive.length+' prenotazion'+(x.attive.length===1?'e':'i')+(x.cancellate.length?' &middot; '+x.cancellate.length+' cancellat'+(x.cancellate.length===1?'a':'e'):'')+'</summary>'
+        +'<div style="margin-top:6px;font-size:12px;line-height:1.7">'
+        +x.attive.map(function(b){ return '<div>'+(fpRef(b)?'<span style="font-family:monospace">'+esc(fpRef(b))+'</span> &middot; ':'')+esc(b.ospite_nome||'')+' &middot; '+dateIt(b.checkin)+' &rarr; '+dateIt(b.checkout)+' &middot; <strong>'+eur(fpCommissione(b))+'</strong></div>'; }).join('')
+        +x.cancellate.map(function(b){ return '<div style="color:var(--text-light)"><s>'+esc(b.ospite_nome||'')+' &middot; '+dateIt(b.checkin)+' &rarr; '+dateIt(b.checkout)+'</s> cancellata: in fattura solo se c&rsquo;&egrave; una penale</div>'; }).join('')
+        +'</div></details>';
+      html+='<tr style="'+(ok?'opacity:0.55':'')+'">'
+        +'<td '+td+'><input type="checkbox" '+(ok?'checked':'')+' onchange="fpToggle(\''+esc(x.key)+'\',this.checked)" title="'+(ok?'Scaricata il '+dateIt(x.fatta):'Segna come scaricata')+'"></td>'
+        +'<td '+td+'>'+nomeProp(x.prop)+'</td>'
+        +'<td '+tdr+'>'+x.attive.length+'</td>'
+        +'<td '+tdr+'><strong>'+eur(x.tot)+'</strong></td>'
+        +'<td '+td+'>'+det+'</td>'
+        +'</tr>';
+    });
+    html+='</tbody></table></div></div>';
+  })();
   box.innerHTML=html;
 }
 
