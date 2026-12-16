@@ -24,8 +24,9 @@
  * 2.1 → pulizie: artt. 7.3-7.5 (costo pagato dall'ospite, partita di giro,
  *       esempio numerico), artt. 7.1 e 8.3 con pulizie e tassa di soggiorno
  *       escluse dalla base, voce del report "Pulizie pagate dall'ospite".
- * 2.2 → art. 11-bis.1: apertura e chiusura stagionale della piscina escluse
- *       dal servizio, a cura e carico del Mandante.
+ * 2.2 → art. 11-bis riscritto: il servizio verde e piscina è solo cura
+ *       ordinaria e pulizia; impianti, irrigazione, apertura e chiusura della
+ *       piscina e interventi straordinari restano al Mandante (11-bis.2).
  */
 
 const v15 = require('./mandato-v1.5');
