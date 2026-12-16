@@ -15,7 +15,7 @@ const { risolviTemplate, generaPdf, nomeMandante, clausolePratica, dataIt } = re
 const store = require('./contracts-store');
 const {
   applicaWriteBack, campiFiscaliMancanti, anteprimaEliminazione, eliminaScritture,
-  anteprimaPulizia, applicaPulizia, datiRinnovo,
+  anteprimaPulizia, applicaPulizia, datiRinnovo, datiAnagrafica,
 } = require('./contracts-writeback');
 
 /** Sede di Houzly: luogo di conclusione di ogni contratto. */
@@ -393,6 +393,19 @@ function createContractsAdminRouter(deps) {
         }
       }
 
+      /* — contratto nuovo su schede esistenti —
+       * Proprietario e immobile scelti dalle tendine: i loro dati vengono
+       * dall'anagrafica, così l'anteprima è già completa e il proprietario
+       * nel modulo deve solo controllarli. */
+      if (!base && (ownerId || propertyId)) {
+        const a = await datiAnagrafica(getDb, {
+          ownerId: ownerId || null,
+          propertyId: propertyId || null,
+          tipoSoggetto: mandante && mandante.tipoSoggetto,
+        });
+        base = { mandante: a.mandante, immobile: a.immobile, comproprietari: a.comproprietari, soloAnagrafica: true };
+      }
+
       const template = getTemplate(VERSIONE_ATTIVA);
       const { token, tokenHash } = store.generaToken();
       const riferimento = await store.prossimoRiferimento(getDb);
@@ -406,7 +419,7 @@ function createContractsAdminRouter(deps) {
         // alla firma. Vuoti per un cliente nuovo: i record si creano allora.
         ownerId: (base && base.ownerId) || ownerId || null,
         propertyId: (base && base.propertyId) || propertyId || null,
-        rinnovo: base ? base.rinnovo : null,
+        rinnovo: base && base.rinnovo ? base.rinnovo : null,
         templateVersione: VERSIONE_ATTIVA,
         tokenHash,
         scadenzaAt: new Date(Date.now() + GIORNI_VALIDITA * 86400000).toISOString(),
@@ -425,7 +438,7 @@ function createContractsAdminRouter(deps) {
         pdfFinale: null,
         templateSnapshot: null,
         audit: [store.eventoAudit(
-          base
+          base && base.rinnovo
             ? `Pratica di rinnovo creata dal backoffice (contratto ${base.rinnovo.praticaRif || 'del ' + (dataIt(base.rinnovo.data) || '?')})`
             : 'Pratica creata dal backoffice',
           null
