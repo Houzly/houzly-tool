@@ -6900,7 +6900,7 @@ function genPreFattura(bid, dest, soloHtml){
       +'<tr><td style="padding:3px 0">Totale pagato dall\'ospite</td><td style="text-align:right;padding:3px 0">'+eur(b.tot)+'</td></tr>'
       +'<tr><td style="padding:3px 0;color:#777">&nbsp;&nbsp;&#8211; Commissione OTA ('+escHtml(b.canale)+')</td><td style="text-align:right;padding:3px 0;color:#c00">'+eur(c.comm_ota)+'</td></tr>'
       +(c.tassa>0?'<tr><td style="padding:3px 0;color:#777">&nbsp;&nbsp;&#8211; Tassa di soggiorno</td><td style="text-align:right;padding:3px 0;color:#c00">'+eur(c.tassa)+'</td></tr>':'')
-      +(c.pulizia>0?'<tr><td style="padding:3px 0;color:#777">&nbsp;&nbsp;&#8211; Spese pulizia</td><td style="text-align:right;padding:3px 0;color:#c00">'+eur(c.pulizia)+'</td></tr>':'')
+      +(c.pulizia>0?'<tr><td style="padding:3px 0;color:#777">&nbsp;&nbsp;&#8211; Pulizie pagate dall&rsquo;ospite</td><td style="text-align:right;padding:3px 0;color:#c00">'+eur(c.pulizia)+'</td></tr>':'')
       +'<tr><td style="padding:3px 0;color:#777">&nbsp;&nbsp;&#8211; Compenso Houzly ('+b.houzly_perc+'% '+(b.iva22?'+ IVA 22%':'esente IVA')+')</td><td style="text-align:right;padding:3px 0;color:#c00">'+eur(c.houzly+(c.iva22||0))+'</td></tr>'
       +'<tr style="border-top:1px solid #c0ccf8"><td style="padding:6px 0;font-weight:700">Netto Proprietario</td><td style="text-align:right;padding:6px 0;font-weight:700;color:#4361ee">'+eur(c.canone)+'</td></tr>'
       +'</table>'
@@ -7872,7 +7872,7 @@ function previewReportProp(){
        +'<div class="rpt-sum-row"><span>Commissioni OTA</span><span style="color:var(--red)">- '+eur(r2(bks.reduce(function(s,b){return s+b.calc.comm_ota;},0)))+'</span></div>'
        +(bks.some(function(b){return b.calc.rimborso>0;})?'<div class="rpt-sum-row"><span>Rimborsi ospiti</span><span style="color:var(--red)">- '+eur(r2(bks.reduce(function(s,b){return s+(b.calc.rimborso||0);},0)))+'</span></div>':'')
        +'<div class="rpt-sum-row"><span>Tasse di soggiorno</span><span style="color:var(--red)">- '+eur(r2(bks.reduce(function(s,b){return s+b.calc.tassa;},0)))+'</span></div>'
-       +'<div class="rpt-sum-row"><span>Spese pulizia</span><span style="color:var(--red)">- '+eur(r2(bks.reduce(function(s,b){return s+b.calc.pulizia;},0)))+'</span></div>'
+       +'<div class="rpt-sum-row"><span>Pulizie pagate dall\u2019ospite</span><span style="color:var(--red)">- '+eur(r2(bks.reduce(function(s,b){return s+b.calc.pulizia;},0)))+'</span></div>'
        +(bks.some(function(b){return b.calc.extra_owner>0;})?'<div class="rpt-sum-row"><span>Costi extra pagati dall\'ospite (gas e simili)</span><span style="color:var(--red)">- '+eur(r2(bks.reduce(function(s,b){return s+(b.calc.extra_owner||0);},0)))+'</span></div>':'')
        +'<div class="rpt-sum-row"><span>Compenso Houzly</span><span style="color:var(--orange)">- '+eur(r2(bks.reduce(function(s,b){return s+b.calc.houzly;},0)))+'</span></div>'
        +(bks.some(function(b){return b.iva22;})?'<div class="rpt-sum-row"><span>IVA 22% su Houzly</span><span style="color:var(--orange)">- '+eur(r2(bks.reduce(function(s,b){return s+(b.iva22?b.calc.iva22:0);},0)))+'</span></div>':'')
@@ -8012,7 +8012,7 @@ function previewReportProp(){
        +'<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid #fad0d8;color:#3d2020"><span>Totale Lordo</span><span style="font-weight:600">'+eur(r2(bksBlack.reduce(function(s,b){return s+b.calc.tot;},0)))+'</span></div>'
        +'<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid #fad0d8;color:#3d2020"><span>Commissioni OTA</span><span style="color:#c0122c">- '+eur(r2(bksBlack.reduce(function(s,b){return s+b.calc.comm_ota;},0)))+'</span></div>'
        +(bksBlack.some(function(b){return b.calc.rimborso>0;})?'<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid #fad0d8;color:#3d2020"><span>Rimborsi ospiti</span><span style="color:#c0122c">- '+eur(r2(bksBlack.reduce(function(s,b){return s+(b.calc.rimborso||0);},0)))+'</span></div>':'')
-       +'<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid #fad0d8;color:#3d2020"><span>Spese pulizia</span><span style="color:#c0122c">- '+eur(r2(bksBlack.reduce(function(s,b){return s+b.calc.pulizia;},0)))+'</span></div>'
+       +'<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid #fad0d8;color:#3d2020"><span>Pulizie pagate dall\u2019ospite</span><span style="color:#c0122c">- '+eur(r2(bksBlack.reduce(function(s,b){return s+b.calc.pulizia;},0)))+'</span></div>'
        +'<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid #fad0d8;color:#3d2020"><span>Compenso Houzly</span><span style="color:#b85c00">- '+eur(r2(bksBlack.reduce(function(s,b){return s+b.calc.houzly;},0)))+'</span></div>'
        +(function(){var rimbBlk=r2(bksBlack.reduce(function(s,b){return s+(b.calc.rimborso_pulizie||0);},0));return rimbBlk>0?'<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid #fad0d8;color:#3d2020"><span>Rimborso pulizia al proprietario</span><span style="color:#0a7d3c;font-weight:600">+ '+eur(rimbBlk)+'</span></div>':'';})()
        +'<div style="display:flex;justify-content:space-between;padding:8px 0;margin-top:4px;color:#3d2020"><span style="font-weight:700">Totale spettante al proprietario</span><span style="font-weight:800;font-size:16px;color:#c0122c">'+eur(r2(bksBlack.reduce(function(s,b){return s+(b.calc.canone_totale||b.calc.canone);},0)))+'</span></div>'
@@ -8288,7 +8288,7 @@ function printReportContinue(selectedAntIds, markRecuperati){
      +srow('Commissioni OTA','- '+eur(bksNorm.reduce(function(s,b){return s+b.calc.comm_ota;},0)),'neg')
      +(bksNorm.some(function(b){return b.calc.rimborso>0;})?srow('Rimborsi ospiti','- '+eur(r2(bksNorm.reduce(function(s,b){return s+(b.calc.rimborso||0);},0))),'neg'):'')
      +srow('Tasse di soggiorno','- '+eur(bksNorm.reduce(function(s,b){return s+b.calc.tassa;},0)),'neg')
-     +srow('Spese pulizia','- '+eur(bksNorm.reduce(function(s,b){return s+b.calc.pulizia;},0)),'neg')
+     +srow('Pulizie pagate dall\u2019ospite','- '+eur(bksNorm.reduce(function(s,b){return s+b.calc.pulizia;},0)),'neg')
      +(bksNorm.some(function(b){return b.calc.extra_owner>0;})?srow('Costi extra pagati dall\'ospite (gas e simili)','- '+eur(r2(bksNorm.reduce(function(s,b){return s+(b.calc.extra_owner||0);},0))),'neg'):'')
      +srow('Compenso Houzly','- '+eur(bksNorm.reduce(function(s,b){return s+b.calc.houzly;},0)),'neg')
      +(bksNorm.some(function(b){return b.iva22;})?srow('IVA 22% su Houzly','- '+eur(bksNorm.reduce(function(s,b){return s+(b.iva22?b.calc.iva22:0);},0)),'neg'):'')
@@ -8346,7 +8346,7 @@ function printReportContinue(selectedAntIds, markRecuperati){
      +srow('Totale Lordo',eur(bksBlk.reduce(function(s,b){return s+b.calc.tot;},0)))
      +srow('Commissioni OTA','- '+eur(bksBlk.reduce(function(s,b){return s+b.calc.comm_ota;},0)),'neg')
      +(bksBlk.some(function(b){return b.calc.rimborso>0;})?srow('Rimborsi ospiti','- '+eur(r2(bksBlk.reduce(function(s,b){return s+(b.calc.rimborso||0);},0))),'neg'):'')
-     +srow('Spese pulizia','- '+eur(bksBlk.reduce(function(s,b){return s+b.calc.pulizia;},0)),'neg')
+     +srow('Pulizie pagate dall\u2019ospite','- '+eur(bksBlk.reduce(function(s,b){return s+b.calc.pulizia;},0)),'neg')
      +srow('Compenso Houzly','- '+eur(bksBlk.reduce(function(s,b){return s+b.calc.houzly;},0)),'neg')
      +(rimbBlk2>0?srow('Rimborso pulizia al proprietario','+ '+eur(rimbBlk2),'pos'):'')
      +srow('Totale spettante (solo informativo)',eur(totBlk),'total')
