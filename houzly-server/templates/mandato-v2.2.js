@@ -1,8 +1,11 @@
 /**
  * Template contratto di mandato Houzly — versione 2.2
  *
- * Rispetto alla 2.1: art. 11-bis.1, servizio piscina senza apertura e
- * chiusura stagionale, che restano espressamente a cura e carico del Mandante.
+ * Rispetto alla 2.1: art. 11-bis riscritto. Il servizio verde e piscina è
+ * solo cura ordinaria e pulizia (prato, giardino, siepi; pulizia della vasca
+ * e trattamento dell'acqua). Impianti, irrigazione, apertura e chiusura
+ * stagionale della piscina e interventi straordinari restano espressamente
+ * a cura e carico del Mandante (nuovo comma 11-bis.2, in doppia firma).
  *
  * Versione 2.1:
  * Rispetto alla 2.0: art. 7.3-7.5 spiegano che il costo pulizie lo paga
@@ -739,67 +742,78 @@ module.exports = {
     {
       id: 'art11bis',
       numero: 'Art. 11-bis',
-      titolo: 'Servizi accessori di gestione {{servizi11bisOggetto}}',
+      titolo: 'Servizi accessori {{servizi11bisOggetto}}',
       // Incluso solo se il Mandante ha attivato almeno uno fra verde e piscina.
+      // Dalla 2.2 il servizio è solo cura ordinaria e pulizia: impianti,
+      // irrigazione, apertura e chiusura della piscina restano al Mandante.
       commi: [
         {
           n: '11-bis.1',
           testo:
-            'Le parti danno atto che il mandato di cui all\u2019art. 2 comprende altres\u00ec la ' +
-            'gestione ordinaria {{servizi11bisOggetto}}, nei termini seguenti:',
+            'Le parti danno atto che il mandato di cui all’art. 2 comprende altresì ' +
+            'l’organizzazione dei seguenti servizi ordinari {{servizi11bisOggetto}}, eseguiti da ' +
+            'fornitori terzi secondo la frequenza concordata:',
           elencoCondizionale: [
             {
               chiave: 'verde',
               testo:
-                '**aree verdi pertinenziali**: cura del giardino, del prato, delle siepi e delle ' +
-                'alberature, gestione e manutenzione degli impianti di irrigazione;',
+                '**aree verdi pertinenziali**: taglio del prato, cura del giardino e delle siepi, ' +
+                'pulizia delle aree esterne;',
             },
             {
               chiave: 'piscina',
               testo:
-                '**piscina**: trattamento chimico delle acque, pulizia e manutenzione tecnica ordinaria ' +
-                'degli impianti durante il periodo di apertura. **L\u2019apertura e la chiusura ' +
-                'stagionale della piscina non sono comprese nel servizio e restano a cura e a carico ' +
-                'del Mandante**, che vi provvede direttamente o tramite fornitori di sua scelta, ' +
-                'garantendo la piscina in funzione per il periodo concordato con la Mandataria.',
+                '**piscina**: pulizia della vasca e trattamento dell’acqua durante il periodo di ' +
+                'apertura.',
             },
           ],
         },
         {
           n: '11-bis.2',
           testo:
-            'La Mandataria delega l\u2019esecuzione materiale di tali servizi a professionisti terzi ' +
-            'qualificati (a titolo esemplificativo: aziende agricole e di giardinaggio, ditte ' +
-            'specializzate nel trattamento di piscine), da essa selezionati e coordinati. La ' +
-            'Mandataria resta unico interlocutore operativo del Mandante per tali servizi, in ' +
-            'coerenza con la logica del mandato.',
+            'La Mandataria non è un’impresa specializzata in impianti e non assume alcun onere ' +
+            'tecnico su di essi. **Restano pertanto esclusi dal servizio, e a cura e carico del ' +
+            'Mandante**, che vi provvede direttamente o tramite tecnici di sua scelta: l’apertura e ' +
+            'la chiusura stagionale della piscina; la manutenzione, la riparazione e la sostituzione ' +
+            'degli impianti e delle attrezzature della piscina (pompe, filtri, impianti di trattamento ' +
+            'e di riscaldamento) e dell’impianto di irrigazione; gli interventi straordinari sulle ' +
+            'aree verdi (potatura di alberi ad alto fusto, abbattimenti, rifacimento di prati o ' +
+            'piantumazioni). La Mandataria si limita a segnalare tempestivamente al Mandante i guasti ' +
+            'o le anomalie di cui venga a conoscenza.',
         },
         {
           n: '11-bis.3',
           testo:
-            'La Mandataria organizza un sopralluogo tecnico con i fornitori incaricati, all\u2019esito ' +
-            'del quale verranno determinati la consistenza e la frequenza degli interventi ' +
-            'necessari, in relazione alle caratteristiche specifiche dell\u2019Immobile e delle sue ' +
-            'pertinenze, nonch\u00e9 il corrispettivo economico dovuto ai fornitori per la prestazione. ' +
-            'Tale corrispettivo resta a carico del Mandante e pu\u00f2 essere trattenuto ' +
-            'sull\u2019accredito mensile secondo le modalit\u00e0 di cui all\u2019art. 11.5.',
+            'La Mandataria affida l’esecuzione dei servizi di cui al comma 11-bis.1 a fornitori ' +
+            'terzi qualificati (a titolo esemplificativo: aziende di giardinaggio, ditte specializzate ' +
+            'nella pulizia delle piscine), da essa selezionati e coordinati, e resta l’interlocutore ' +
+            'del Mandante per tali servizi, in coerenza con la logica del mandato.',
         },
         {
           n: '11-bis.4',
           testo:
-            'L\u2019attivit\u00e0 di organizzazione, coordinamento e supervisione svolta dalla Mandataria ' +
-            'per i servizi di cui al presente articolo \u00e8 remunerata dalla **commissione di gestione ' +
-            'di cui all\u2019art. 7**, che le parti danno atto essere stata concordata tenendo gi\u00e0 conto ' +
-            'di tali servizi. **Nessuna commissione ulteriore, aggiuntiva o maggiorata \u00e8 dovuta alla ' +
-            'Mandataria a questo titolo.**',
+            'La Mandataria organizza un sopralluogo con i fornitori incaricati, all’esito del quale ' +
+            'verranno determinati la consistenza e la frequenza degli interventi, in relazione alle ' +
+            'caratteristiche dell’Immobile e delle sue pertinenze, nonché il corrispettivo dovuto ai ' +
+            'fornitori. Tale corrispettivo resta a carico del Mandante e può essere trattenuto ' +
+            'sull’accredito mensile secondo le modalità di cui all’art. 11.5.',
         },
         {
           n: '11-bis.5',
           testo:
-            'La Mandataria seleziona i fornitori secondo criteri di professionalit\u00e0, ma non risponde ' +
+            'L’attività di organizzazione e coordinamento svolta dalla Mandataria per i servizi di cui ' +
+            'al presente articolo è remunerata dalla **commissione di gestione di cui all’art. 7**, ' +
+            'che le parti danno atto essere stata concordata tenendo già conto di tali servizi. ' +
+            '**Nessuna commissione ulteriore, aggiuntiva o maggiorata è dovuta alla Mandataria a ' +
+            'questo titolo.**',
+        },
+        {
+          n: '11-bis.6',
+          testo:
+            'La Mandataria seleziona i fornitori secondo criteri di professionalità, ma non risponde ' +
             'dei vizi della prestazione resa dai terzi, restando obbligata unicamente al diligente ' +
-            'coordinamento ai sensi dell\u2019art. 1176, comma 2, c.c. Eventuali contestazioni sulla ' +
-            'qualit\u00e0 del servizio reso saranno gestite dalla Mandataria nei confronti del fornitore ' +
+            'coordinamento ai sensi dell’art. 1176, comma 2, c.c. Eventuali contestazioni sulla ' +
+            'qualità del servizio reso saranno gestite dalla Mandataria nei confronti del fornitore ' +
             'per conto del Mandante.',
         },
       ],
@@ -807,26 +821,25 @@ module.exports = {
     {
       id: 'art11bis_escluso',
       numero: 'Art. 11-bis',
-      titolo: 'Gestione del verde e della piscina',
-      // Variante inclusa quando NON \u00e8 attivato alcun servizio accessorio:
+      titolo: 'Aree verdi e piscina',
+      // Variante inclusa quando NON è attivato alcun servizio accessorio:
       // senza di essa il contratto tacerebbe su chi se ne fa carico.
       commi: [
         {
           n: '11-bis.1',
           testo:
-            'La gestione ordinaria delle aree verdi pertinenziali (giardino, prato, siepi, ' +
-            'alberature, irrigazione) e della piscina (trattamento chimico delle acque, pulizia, ' +
-            'manutenzione tecnica degli impianti, apertura e chiusura stagionale) non rientra nei ' +
-            'servizi oggetto del presente mandato e non \u00e8 compresa nella commissione di cui ' +
-            'all\u2019art. 7.',
+            'La cura delle aree verdi pertinenziali e la gestione della piscina, compresi la pulizia, ' +
+            'il trattamento dell’acqua, l’apertura e la chiusura stagionale e ogni intervento su ' +
+            'impianti e attrezzature (irrigazione, pompe, filtri), non rientrano nei servizi oggetto ' +
+            'del presente mandato e non sono comprese nella commissione di cui all’art. 7.',
         },
         {
           n: '11-bis.2',
           testo:
-            'Ogni onere relativo resta in capo al Mandante, che vi provveder\u00e0 direttamente e a ' +
-            'propria cura, garantendo comunque le condizioni di fruibilit\u00e0 e sicurezza ' +
-            'dell\u2019Immobile per gli ospiti. Le parti potranno concordare per iscritto, in qualsiasi ' +
-            'momento, l\u2019estensione del mandato a tali servizi.',
+            'Ogni onere relativo resta in capo al Mandante, che vi provvederà direttamente e a ' +
+            'propria cura, garantendo comunque le condizioni di fruibilità e sicurezza ' +
+            'dell’Immobile per gli ospiti. Le parti potranno concordare per iscritto, in qualsiasi ' +
+            'momento, l’estensione del mandato ai servizi ordinari di cui al presente articolo.',
         },
       ],
     },
@@ -1056,7 +1069,8 @@ module.exports = {
       {
         key: 'art11bis',
         label:
-          'Art. 11-bis.5 \u2014 Limitazione di responsabilit\u00e0 della Mandataria per le prestazioni ' +
+          'Art. 11-bis.2 e 11-bis.6 \u2014 Esclusione di impianti, irrigazione, apertura e chiusura ' +
+          'della piscina dal servizio; limitazione di responsabilit\u00e0 della Mandataria per le prestazioni ' +
           'eseguite dai fornitori terzi',
       },
       { key: 'art14', label: 'Art. 14 \u2014 Propriet\u00e0 intellettuale del materiale fotografico' },
