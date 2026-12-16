@@ -712,6 +712,35 @@ function comproprietarioDaAnagrafica(c = {}) {
 }
 
 /**
+ * Dati già in anagrafica per un contratto nuovo su proprietario e immobile
+ * esistenti: il proprietario li ritrova compilati nel modulo di firma e il
+ * contratto si legge completo già in anteprima. Restituisce oggetti vuoti
+ * per le schede che non esistono.
+ */
+async function datiAnagrafica(getDb, { ownerId, propertyId, tipoSoggetto } = {}) {
+  if (!ownerId && !propertyId) return { mandante: {}, immobile: {}, comproprietari: [] };
+  const col = await statoCol(getDb);
+  const stato = await col.findOne({ _id: DOC_STATO }, { projection: { proprietari: 1, proprieta: 1 } });
+  const owner = ownerId ? (stato?.proprietari || []).find((o) => o.id === ownerId) : null;
+  const prop = propertyId ? (stato?.proprieta || []).find((p) => p.id === propertyId) : null;
+
+  const comproprietari = (owner?.coprops || [])
+    .map(comproprietarioDaAnagrafica).filter((c) => c.nome || c.cognome);
+  const mandante = owner ? mandanteDaAnagrafica(owner, tipoSoggetto) : {};
+  if (comproprietari.length) {
+    const altri = comproprietari.reduce((t, c) => t + (parseFloat(c.quota) || 0), 0);
+    const mia = Math.round((100 - altri) * 100) / 100;
+    if (mia > 0) mandante.quota = String(mia);
+  }
+  return {
+    mandante,
+    immobile: prop ? immobileDaAnagrafica(prop) : {},
+    comproprietari,
+    email: owner ? testo(owner.email) : '',
+  };
+}
+
+/**
  * Tutto ciò che serve a precompilare la pratica di rinnovo di un contratto.
  * Restituisce null se il contratto non esiste (cancellato nel frattempo).
  */
@@ -1281,6 +1310,7 @@ function campiFiscaliMancanti(caso) {
 module.exports = {
   applicaWriteBack,
   datiRinnovo,
+  datiAnagrafica,
   ripristinaContrattoRinnovato,
   anteprimaEliminazione,
   eliminaScritture,
