@@ -21,6 +21,9 @@
  * 2.0 → rinnovi: premessa g) che richiama il contratto rinnovato, art. 4.1 a
  *       scadenza fissa senza rinnovo tacito, articoli aggiuntivi numerati
  *       nell'art. 20, ognuno con l'eventuale approvazione specifica.
+ * 2.1 → pulizie: artt. 7.3-7.5 (costo pagato dall'ospite, partita di giro,
+ *       esempio numerico), artt. 7.1 e 8.3 con pulizie e tassa di soggiorno
+ *       escluse dalla base, voce del report "Pulizie pagate dall'ospite".
  */
 
 const v15 = require('./mandato-v1.5');
@@ -29,6 +32,7 @@ const v17 = require('./mandato-v1.7');
 const v18 = require('./mandato-v1.8');
 const v19 = require('./mandato-v1.9');
 const v20 = require('./mandato-v2.0');
+const v21 = require('./mandato-v2.1');
 
 const TEMPLATES = {
   '1.5': v15,
@@ -37,9 +41,10 @@ const TEMPLATES = {
   '1.8': v18,
   '1.9': v19,
   '2.0': v20,
+  '2.1': v21,
 };
 
-const VERSIONE_ATTIVA = '2.0';
+const VERSIONE_ATTIVA = '2.1';
 
 function getTemplate(versione = VERSIONE_ATTIVA) {
   const t = TEMPLATES[versione];
