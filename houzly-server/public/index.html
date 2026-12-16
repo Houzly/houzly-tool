@@ -1961,6 +1961,7 @@ input.row-cb{width:16px;height:16px;cursor:pointer;accent-color:var(--blue)}
         <div class="field"><label>CAP</label><input type="text" id="az-cap"></div>
         <div class="field"><label>Comune</label><input type="text" id="az-comune"></div>
         <div class="field"><label>Provincia</label><input type="text" id="az-prov" maxlength="2"></div>
+        <div class="field"><label>Legale rappresentante</label><input type="text" id="az-legale" placeholder="Nome e cognome di chi firma"></div>
         <div class="field"><label>Codice SDI / PEC</label><input type="text" id="az-sdi"></div>
         <div class="field"><label>Email Azienda</label><input type="email" id="az-email"></div>
         <div class="field"><label>Email Commercialista (per XML)</label><input type="email" id="az-email-comm"></div>
@@ -4927,7 +4928,7 @@ function openModalProprietario(){
   setTipo('persona_fisica');
   ['pf-nome','pf-cognome','pf-cf','pf-via','pf-cap','pf-comune','pf-prov','pf-email','pf-iban',
    'pf-sesso','pf-data-nascita','pf-comune-nascita','pf-prov-nascita','pf-codice-comune',
-   'az-rs','az-piva','az-cf','az-via','az-cap','az-comune','az-prov','az-sdi','az-email','az-email-comm','az-iban']
+   'az-rs','az-piva','az-cf','az-via','az-cap','az-comune','az-prov','az-sdi','az-email','az-email-comm','az-iban','az-legale']
     .forEach(function(fid){var el=document.getElementById(fid);if(el)el.value='';});
   var _fc=document.getElementById('fisc-cedolare');if(_fc)_fc.checked=true;
   showPropTab('base');renderCoprops();
@@ -5068,7 +5069,7 @@ function saveProprietario(){
   } else {
     var rs=g('az-rs'),piva=g('az-piva');
     if(!rs||!piva){toast('Compila Ragione Sociale e P.IVA');return;}
-    Object.assign(obj,{ragione_sociale:rs,piva:piva,cf_az:g('az-cf'),via:g('az-via'),cap:g('az-cap'),comune:g('az-comune'),provincia:g('az-prov'),sdi:g('az-sdi'),email:g('az-email'),email_comm:g('az-email-comm'),iban:g('az-iban').toUpperCase().replace(/\s+/g,'')});
+    Object.assign(obj,{ragione_sociale:rs,piva:piva,cf_az:g('az-cf'),via:g('az-via'),cap:g('az-cap'),comune:g('az-comune'),provincia:g('az-prov'),sdi:g('az-sdi'),legale_rapp:g('az-legale'),email:g('az-email'),email_comm:g('az-email-comm'),iban:g('az-iban').toUpperCase().replace(/\s+/g,'')});
   }
   if(editId){
     var idx=DB.proprietari.findIndex(function(x){return x.id===editId;});
@@ -5127,6 +5128,7 @@ function editOwner(id){
     setVal('az-rs',p.ragione_sociale);setVal('az-piva',p.piva);setVal('az-cf',p.cf_az);
     setVal('az-via',p.via);setVal('az-cap',p.cap);setVal('az-comune',p.comune);
     setVal('az-prov',p.provincia);setVal('az-sdi',p.sdi);setVal('az-email',p.email);
+    setVal('az-legale',p.legale_rapp);
     setVal('az-email-comm',p.email_comm);
     setVal('az-iban',p.iban);
   }
@@ -5134,7 +5136,7 @@ function editOwner(id){
   showPropTab('base');renderCoprops();
   document.getElementById('mprop-title').textContent='Modifica Proprietario';
   var btnS=document.getElementById('btn-save-prop');
-  if(btnS){btnS.setAttribute('data-edit-id',id);btnS.textContent='&#128190; Aggiorna Proprietario';}
+  if(btnS){btnS.setAttribute('data-edit-id',id);btnS.textContent='💾 Aggiorna Proprietario';}
   openModal('modal-proprietario');
 }
 // ─── PROPERTY GROUPS ─────────────────────────────────────────────────────────
@@ -5168,7 +5170,7 @@ function editGruppo(id){
   var g=DB.propGroups.find(function(x){return x.id===id;});if(!g)return;
   document.getElementById('mgruppo-title').textContent='Modifica Gruppo';
   document.getElementById('gruppo-nome').value=g.nome;
-  var btnS=document.getElementById('btn-save-gruppo');btnS.setAttribute('data-edit-id',id);btnS.textContent='&#128190; Aggiorna';
+  var btnS=document.getElementById('btn-save-gruppo');btnS.setAttribute('data-edit-id',id);btnS.textContent='💾 Aggiorna';
   renderGruppoProps(g.children);
   openModal('modal-gruppo');
 }
@@ -5402,7 +5404,7 @@ function editProp(id){
     if(ivaSel) ivaSel.value=(p.iva22_override===true?'1':(p.iva22_override===false?'0':''));
     updatePropCommPreview();
     var btnS2=document.getElementById('btn-save-prop2');
-    if(btnS2){btnS2.setAttribute('data-edit-id',id);btnS2.textContent='&#128190; Aggiorna';}
+    if(btnS2){btnS2.setAttribute('data-edit-id',id);btnS2.textContent='💾 Aggiorna';}
     var t2=document.getElementById('mprop2-title');if(t2)t2.textContent='Modifica Proprietà';
   },0);
 }
