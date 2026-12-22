@@ -104,8 +104,12 @@ function arricchisciPersona(p = {}) {
       (p.provincia ? ` (${String(p.provincia).toUpperCase()})` : '')
     : p.residenza || '';
 
+  // La data arriva dal modulo come AAAA-MM-GG: nel contratto va GG/MM/AAAA.
+  const iso = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(p.dataNascita || '').trim());
+
   return {
     ...p,
+    dataNascita: iso ? `${iso[3]}/${iso[2]}/${iso[1]}` : p.dataNascita,
     nomeCompleto,
     luogoNascitaCompleto,
     residenzaCompleta,
