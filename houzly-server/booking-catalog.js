@@ -46,7 +46,7 @@ module.exports = {
   3429461: { slug: "casa-roseto", name: "Casa Roseto", maxGuests: 4, cleaningFee: 80, policy: 'flessibile' },
   3454101: { slug: "il-rifugio-di-oreste", name: "Il Rifugio di Oreste", maxGuests: 4, cleaningFee: 80, policy: 'flessibile' },
   3455906: { slug: "resp-suites", name: "Resp Suites", maxGuests: 6, cleaningFee: 80, policy: 'flessibile' },
-  3498711: { slug: "villa-la-poggetta", name: "Villa La Poggetta", maxGuests: 12, cleaningFee: 250, policy: 'flessibile' },
+  3498711: { slug: "villa-la-poggetta", name: "Villa La Poggetta", maxGuests: 16, cleaningFee: 400, policy: 'flessibile' },
   3509251: { slug: "casa-materia", name: "Casa Materia", maxGuests: 4, cleaningFee: 80, policy: 'flessibile' },
   3585750: { slug: "la-terrazza-di-mandri", name: "La Terrazza di Mandri — Jacuzzi panoramica", maxGuests: 4, cleaningFee: 80, policy: 'flessibile' },
 };
