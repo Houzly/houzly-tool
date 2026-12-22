@@ -24,7 +24,9 @@
  * 2.1 → pulizie: artt. 7.3-7.5 (costo pagato dall'ospite, partita di giro,
  *       esempio numerico), artt. 7.1 e 8.3 con pulizie e tassa di soggiorno
  *       escluse dalla base, voce del report "Pulizie pagate dall'ospite".
- * 2.2 → art. 11-bis riscritto: il servizio verde e piscina è solo cura
+ * 2.2 → art. 11-bis.1: apertura e chiusura stagionale della piscina escluse
+ *       dal servizio, a cura e carico del Mandante.
+ * 2.3 → art. 11-bis riscritto: il servizio verde e piscina è solo cura
  *       ordinaria e pulizia; impianti, irrigazione, apertura e chiusura della
  *       piscina e interventi straordinari restano al Mandante (11-bis.2).
  */
@@ -37,6 +39,7 @@ const v19 = require('./mandato-v1.9');
 const v20 = require('./mandato-v2.0');
 const v21 = require('./mandato-v2.1');
 const v22 = require('./mandato-v2.2');
+const v23 = require('./mandato-v2.3');
 
 const TEMPLATES = {
   '1.5': v15,
@@ -47,9 +50,10 @@ const TEMPLATES = {
   '2.0': v20,
   '2.1': v21,
   '2.2': v22,
+  '2.3': v23,
 };
 
-const VERSIONE_ATTIVA = '2.2';
+const VERSIONE_ATTIVA = '2.3';
 
 function getTemplate(versione = VERSIONE_ATTIVA) {
   const t = TEMPLATES[versione];
